@@ -186,6 +186,16 @@ case "${ACTION}" in
       fi
     done
 
+    # Note: In Google Cloud IAM, roles/owner does NOT include iap.tunnelInstances.accessViaIAP;
+    # explicitly grant roles/iap.tunnelResourceAccessor so OWNER_EMAIL can open IAP TCP tunnels.
+    if [[ "${OWNER_EMAIL}" == *"@"* ]]; then
+      run_or_print gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+        --member="user:${OWNER_EMAIL}" \
+        --role="roles/iap.tunnelResourceAccessor" \
+        --format="none" \
+        --quiet
+    fi
+
     echo "==> 3. Ensure VPC firewall rule allows Google Cloud IAP (35.235.240.0/20 -> tcp:22,tcp:4310)"
     if [[ "${DRY_RUN}" == "true" ]] || ! gcloud compute firewall-rules describe "${IAP_RULE}" \
       --project="${PROJECT_ID}" "${BILLING_ARGS[@]}" --format="value(name)" --quiet >/dev/null 2>&1; then

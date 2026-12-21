@@ -148,7 +148,7 @@ else
   if [[ ! -f /opt/loadparty/Dockerfile ]]; then
     git clone --depth 1 --branch "\${LP_REF:-main}" "\${LP_REPO}" /opt/loadparty
   fi
-  docker build -t loadparty/loadparty:local /opt/loadparty
+  DOCKER_BUILDKIT=1 docker build --network=host -t loadparty/loadparty:local /opt/loadparty
   RUN_IMAGE="loadparty/loadparty:local"
 fi
 

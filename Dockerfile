@@ -3,7 +3,7 @@ FROM node:24-bookworm-slim AS base
 ENV PNPM_HOME=/pnpm
 ENV PATH="$PNPM_HOME:$PATH"
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-RUN corepack enable && corepack prepare pnpm@11.9.0 --activate
+RUN npm install -g pnpm@11.9.0 && pnpm --version
 
 FROM base AS deps
 WORKDIR /app

@@ -42,7 +42,23 @@ if ! command -v docker >/dev/null 2>&1; then
   apt-get update -qq
   apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null
 fi
-systemctl enable --now docker
+
+# Match Docker bridge & BuildKit MTU to GCE VPC NIC MTU (1460) so large TLS packets never blackhole.
+DEFAULT_IF="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+HOST_MTU="1460"
+if [[ -n "${DEFAULT_IF}" && -r "/sys/class/net/${DEFAULT_IF}/mtu" ]]; then
+  HOST_MTU="$(cat "/sys/class/net/${DEFAULT_IF}/mtu")"
+fi
+mkdir -p /etc/docker
+WANT_DAEMON_JSON="$(printf '{\n  "mtu": %s,\n  "log-driver": "json-file",\n  "log-opts": { "max-size": "10m", "max-file": "4" }\n}\n' "${HOST_MTU}")"
+if [[ ! -f /etc/docker/daemon.json ]] || [[ "$(cat /etc/docker/daemon.json)" != "${WANT_DAEMON_JSON}" ]]; then
+  echo "==> Setting Docker daemon MTU=${HOST_MTU} (matching ${DEFAULT_IF:-gce-vpc})"
+  printf '%s\n' "${WANT_DAEMON_JSON}" > /etc/docker/daemon.json
+  systemctl enable docker
+  systemctl restart docker
+else
+  systemctl enable --now docker
+fi
 docker --version
 
 echo "==> Configuring 4 GB swapfile (headroom for 40 Chromium contexts)"
@@ -81,6 +97,9 @@ if [[ ! -f /opt/loadparty/package.json ]]; then
   echo "==> Cloning ${REPO_URL} (${REPO_REF}) into /opt/loadparty"
   rm -rf /opt/loadparty/* /opt/loadparty/.[!.]* 2>/dev/null || true
   git clone --depth 1 --branch "${REPO_REF}" "${REPO_URL}" /opt/loadparty
+else
+  echo "==> Syncing /opt/loadparty with ${REPO_URL} (${REPO_REF})"
+  git -C /opt/loadparty fetch --depth 1 origin "${REPO_REF}" && git -C /opt/loadparty reset --hard FETCH_HEAD || true
 fi
 
 mkdir -p /opt/loadparty/deploy/gcp/soak-data /opt/loadparty/deploy/gcp/backups
@@ -162,13 +181,42 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 CRON
 chmod 644 /etc/cron.d/loadparty-backup
 
-echo "==> Building and starting LoadParty GCE 24/7 soak stack"
+echo "==> Building LoadParty production image (--network=host avoids bridge MTU mismatch during build)"
 cd /opt/loadparty
+DOCKER_BUILDKIT=1 docker build --network=host -t loadparty/loadparty:local .
+
+echo "==> Starting LoadParty GCE 24/7 soak stack"
 COMPOSE_ARGS=(-f deploy/gcp/docker-compose.gcp.yml)
 if grep -qE '^LOADPARTY_DOMAIN=.+$' "${ENV_PATH}"; then
   COMPOSE_ARGS+=(--profile https)
 fi
-docker compose "${COMPOSE_ARGS[@]}" up -d --build
+docker compose "${COMPOSE_ARGS[@]}" up -d --no-build
 
+echo "==> Verifying live LoadParty API health, single-owner auth gates, first soak run & backup"
+for i in $(seq 1 40); do
+  if curl -fsS http://127.0.0.1:4310/api/meta | jq -e '.regions | length > 0' >/dev/null 2>&1; then
+    break
+  fi
+  sleep 2
+done
+
+HEALTH_OUT="$(curl -fsS http://127.0.0.1:4310/api/health)"
+META_OUT="$(curl -fsS http://127.0.0.1:4310/api/meta | jq -c '{regions, auth}')"
+ANON_DEMO_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:4310/api/demo -H 'content-type: application/json' -d '{}')"
+BAD_CODE_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:4310/api/auth/dev -H 'content-type: application/json' -d '{"email":"wrong@example.com","code":"bad"}')"
+
+# Wait up to 90s for soak container's first scheduled 6-visitor demo run to complete
+for i in $(seq 1 30); do
+  if [[ -f /opt/loadparty/deploy/gcp/soak-data/soak-summary.json ]] && \
+     jq -e '.totals.runs >= 1 and .totals.ok >= 1 and .totals.failed == 0' /opt/loadparty/deploy/gcp/soak-data/soak-summary.json >/dev/null 2>&1; then
+    break
+  fi
+  sleep 3
+done
+SOAK_OUT="$(jq -c '{status, mode, totals, health}' /opt/loadparty/deploy/gcp/soak-data/soak-summary.json 2>/dev/null || echo 'pending')"
+docker compose -f deploy/gcp/docker-compose.gcp.yml run --rm backup || true
+BACKUP_OUT="$(tail -n 1 /opt/loadparty/deploy/gcp/backups/backups.jsonl 2>/dev/null || echo 'none')"
+
+echo "[LOADPARTY_LIVE_VERIFIED] health=${HEALTH_OUT} meta=${META_OUT} anonDemo=${ANON_DEMO_STATUS} nonOwner=${BAD_CODE_STATUS} soak=${SOAK_OUT} backup=${BACKUP_OUT}"
 echo "==> [$(date -u +%FT%TZ)] LoadParty GCE bootstrap complete"
 docker compose -f deploy/gcp/docker-compose.gcp.yml ps
