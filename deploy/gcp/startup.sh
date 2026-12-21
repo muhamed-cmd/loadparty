@@ -201,7 +201,7 @@ for i in $(seq 1 40); do
 done
 
 HEALTH_OUT="$(curl -fsS http://127.0.0.1:4310/api/health)"
-META_OUT="$(curl -fsS http://127.0.0.1:4310/api/meta | jq -c '{regions, auth}')"
+META_OUT="$(curl -fsS http://127.0.0.1:4310/api/meta | jq -c '{regions, auth, quickTest}')"
 ANON_DEMO_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:4310/api/demo -H 'content-type: application/json' -d '{}')"
 BAD_CODE_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:4310/api/auth/dev -H 'content-type: application/json' -d '{"email":"wrong@example.com","code":"bad"}')"
 

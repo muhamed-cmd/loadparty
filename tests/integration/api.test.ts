@@ -127,6 +127,7 @@ describe('LoadParty API E2E (embedded probe)', () => {
       demoHoldSeconds: 8,
       demoRateLimitSeconds: 0,
       demoMaxConcurrent: 2,
+      requireDomainVerification: true,
       maxActiveTests: 4,
       probeJoinToken: 'test-join',
     });

@@ -78,6 +78,8 @@ export default function Dashboard() {
   }
 
   const plan = planFor(user.plan, meta);
+  const showDomainsTab = Boolean(meta?.quickTest?.requireDomainVerification);
+  const visibleTabs = showDomainsTab ? TABS : TABS.filter((t) => t.id !== 'domains');
 
   return (
     <div className="page page-app">
@@ -87,7 +89,7 @@ export default function Dashboard() {
             <Wordmark compact />
           </Link>
           <nav className="app-nav" aria-label="Dashboard">
-            {TABS.map((t) => (
+            {visibleTabs.map((t) => (
               <button
                 key={t.id}
                 type="button"

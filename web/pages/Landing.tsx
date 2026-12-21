@@ -1,13 +1,14 @@
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
 import type { MetaResponse } from '@core/types';
 import { api } from '../lib/api';
 import { GITHUB_REPO, LAUNCH_PACK } from '../lib/constants';
+import { normalizeUrl } from '../lib/format';
 import { planList } from '../lib/plans';
 import { useAuth } from '../lib/auth';
 import { useRouter } from '../lib/router';
 import { useMeta } from '../lib/useMeta';
 import { MarketingHeader, SiteFooter } from '../components/MarketingHeader';
-import { Button, Card, Pill } from '../components/ui';
+import { Button, Card, Pill, TextInput } from '../components/ui';
 import { useToast } from '../components/Toast';
 import {
   ArrowRight,
@@ -56,13 +57,43 @@ function Hero({ meta }: { meta: MetaResponse | null }) {
   const { user } = useAuth();
   const { navigate } = useRouter();
   const { toast } = useToast();
+  const [heroUrl, setHeroUrl] = useState('');
+  const [urlLoading, setUrlLoading] = useState(false);
   const [demoLoading, setDemoLoading] = useState(false);
   const [demoError, setDemoError] = useState<string | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
 
-  const runAppHref = user ? '/app' : '/login?next=/app';
   const privateMode = meta?.auth.privateMode ?? false;
   const demoNeedsSignIn = privateMode && !user;
+
+  async function onQuickSubmit(e: FormEvent) {
+    e.preventDefault();
+    setDemoError(null);
+    let target: string;
+    try {
+      target = normalizeUrl(heroUrl);
+    } catch (err) {
+      setDemoError(err instanceof Error ? err.message : 'Enter a valid URL like https://yoursite.com');
+      return;
+    }
+
+    if (privateMode && !user) {
+      navigate(`/login?next=${encodeURIComponent(`/app?url=${encodeURIComponent(target)}`)}`);
+      return;
+    }
+
+    setUrlLoading(true);
+    try {
+      const res = await api.quickTest(target);
+      navigate(`/app/runs/${res.run.id}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not start test. Please try again.';
+      setDemoError(msg);
+      toast(msg, 'error');
+    } finally {
+      setUrlLoading(false);
+    }
+  }
 
   async function runDemo() {
     setDemoLoading(true);
@@ -85,31 +116,57 @@ function Hero({ meta }: { meta: MetaResponse | null }) {
       <div className="hero-in">
         <div className="hero-copy">
           <p className="eyebrow">
-            <Sparkle size={14} /> Open-source crowd load test · AI-built sites
+            <Sparkle size={14} /> Instant crowd load test · Zero setup
           </p>
           <h1 className="hero-title">
             Meet your first 40 visitors before launch day does.
           </h1>
           <p className="hero-sub">
-            Paste a URL and 40 real visitors from 40 different IPs hit your site at once.
-            Then a plain-English report shows latency, errors, Core Web Vitals, where it broke,
-            and what to fix — no scripts, no YAML, no SRE required.
+            Just drop your URL. Real desktop &amp; mobile Chromium browsers hit your site at once
+            and deliver a plain-English launch report in ~25 seconds — no parameters, no DNS setup,
+            no scripts required.
           </p>
+
+          <form className="hero-url-form" onSubmit={onQuickSubmit} noValidate>
+            <div className="url-drop-row">
+              <TextInput
+                id="hero-url"
+                type="text"
+                inputMode="url"
+                aria-label="Paste your website URL to test"
+                placeholder="https://yoursite.com"
+                value={heroUrl}
+                onChange={(e) => {
+                  setHeroUrl(e.target.value);
+                  if (demoError) setDemoError(null);
+                }}
+              />
+              <Button
+                type="submit"
+                variant="primary"
+                size="lg"
+                loading={urlLoading}
+                disabled={demoLoading}
+                icon={!urlLoading ? <Zap size={17} /> : undefined}
+              >
+                Test site
+              </Button>
+            </div>
+          </form>
+
           <div className="hero-ctas">
-            <Button to={runAppHref} variant="primary" size="lg" icon={<ArrowRight size={17} />}>
-              Run a launch test
-            </Button>
             {demoNeedsSignIn ? (
-              <Button to="/login?next=/" variant="secondary" size="lg" icon={<Play size={16} />}>
+              <Button to="/login?next=/" variant="secondary" size="md" icon={<Play size={15} />}>
                 Sign in for the live demo
               </Button>
             ) : (
               <Button
                 variant="secondary"
-                size="lg"
+                size="md"
                 loading={demoLoading}
+                disabled={urlLoading}
                 onClick={() => void runDemo()}
-                icon={!demoLoading ? <Play size={16} /> : undefined}
+                icon={!demoLoading ? <Play size={15} /> : undefined}
               >
                 Try the live demo
               </Button>
@@ -121,14 +178,13 @@ function Hero({ meta }: { meta: MetaResponse | null }) {
           {demoError ? (
             <p className="hero-error" role="alert">
               {demoError}
-              {privateMode ? ' — try again in a minute.' : ' — no signup needed, just wait a minute and try again.'}
             </p>
           ) : null}
           <p className="trust-row" aria-label="Trust signals">
-            <span><Check size={13} /> Open source</span>
-            <span><Check size={13} /> Apache-2.0</span>
-            <span><Check size={13} /> Self-hostable</span>
-            <span><Check size={13} /> {privateMode ? 'Private instance' : 'No signup for demo'}</span>
+            <span><Check size={13} /> Drop URL &amp; go</span>
+            <span><Check size={13} /> ~25s real browser check</span>
+            <span><Check size={13} /> Zero technical setup</span>
+            <span><Check size={13} /> {privateMode ? 'Private instance' : 'Open source · Apache-2.0'}</span>
           </p>
         </div>
 
@@ -255,32 +311,27 @@ function HowItWorks() {
   const steps = [
     {
       icon: <Globe size={18} />,
-      title: 'Paste your URL',
-      body: 'The URL of a site you own or are authorized to test. No scripts, no config.',
-    },
-    {
-      icon: <Shield size={18} />,
-      title: 'Verify ownership',
-      body: 'One DNS TXT record, meta tag or well-known file — or a sandbox run for preview URLs.',
+      title: 'Drop your URL',
+      body: 'Paste the link you are about to launch. No parameters, no scripts, no DNS records.',
     },
     {
       icon: <Users size={18} />,
-      title: '40 visitors arrive',
-      body: 'Real Chromium browsers from 40 IPs across regions hit your site at once, ramp up, hold, ramp down.',
+      title: 'Real browsers arrive at once',
+      body: 'Desktop and Slow-4G mobile Chromium sessions hit your site together to expose real concurrency bottlenecks.',
     },
     {
       icon: <Eye size={18} />,
-      title: 'Read the report',
-      body: 'Latency, errors, Core Web Vitals under load, where it broke, and what to fix first.',
+      title: 'Read & fix in ~25 seconds',
+      body: 'Plain-English verdict, latency curve, Core Web Vitals under load, and copy-paste AI fix prompts.',
     },
   ];
   return (
     <section className="section section-alt" id="how-it-works">
       <div className="section-head">
         <p className="section-kicker">How it works</p>
-        <h2>Four steps, about three minutes</h2>
+        <h2>Drop a URL. Get answers in ~25 seconds.</h2>
         <p className="section-sub">
-          From "paste URL" to a shareable report you can actually read — before you post anywhere.
+          From &ldquo;paste URL&rdquo; to a shareable launch report — zero configuration or technical setup.
         </p>
       </div>
       <ol className="steps">
@@ -476,11 +527,11 @@ function FaqSection() {
   const faqs = [
     {
       q: 'Is this a DDoS tool?',
-      a: 'No. Every hosted run requires you to verify ownership of the domain (DNS TXT, meta tag or well-known file), unverified preview URLs are sandboxed to 5 visitors for 30 seconds, and runs are capped and auto-aborted. There is a kill switch and an abuse inbox. We only test sites you own or are authorized to test.',
+      a: 'No. Runs are strictly capped, limited to one active check per host, rate-limited, SSRF-guarded, identified via LoadPartyBot headers, and automatically aborted immediately if a site starts throwing errors or timing out. Only test sites you own or are authorized to test.',
     },
     {
       q: 'Does "40 unique IPs" mean 40 real people?',
-      a: 'No — be precise. These are 40 concurrent sessions from 40 different source IPs. The free tier uses our datacenter IPs; Crowd mode uses our own ephemeral IPv4 fleet. They are honest for performance and per-IP logic, but some analytics and WAFs may filter or challenge datacenter traffic. They are not a residential audience sample.',
+      a: 'No — be precise. These are concurrent real-browser sessions. Default quick checks use probe IPs; Crowd mode uses an ephemeral IPv4 fleet. They are honest for performance and per-IP logic, though some analytics and WAFs filter datacenter traffic.',
     },
     {
       q: 'Why not just use IPv6 /64 on Vercel?',
@@ -492,19 +543,19 @@ function FaqSection() {
     },
     {
       q: 'Is it really open source and self-hostable?',
-      a: 'Yes. The CLI, probe agent, browser + HTTP engine, report engine and self-host orchestrator are Apache-2.0. You can run a full local crowd and self-host probes. The hosted plan sells the managed fleet, Crowd IPs, scheduling, history and abuse controls — the parts a solo founder cannot self-host cheaply.',
+      a: 'Yes. The CLI, probe agent, browser + HTTP engine, report engine and self-host orchestrator are Apache-2.0. You can run a full local crowd and self-host probes.',
     },
     {
       q: 'What data do you collect?',
-      a: 'The minimum needed to produce the report: session metrics, request timing, a viewport screenshot of the page (not private or authenticated data), and the source IPs used. Reports are private by default; you choose to make them public.',
+      a: 'The minimum needed to produce the report: session metrics, request timing, a viewport screenshot of the page (not private or authenticated data), and the source IPs used.',
     },
     {
       q: 'Who is this for — and not for?',
-      a: 'For solo founders and vibe-coders who shipped with Lovable, Bolt, Cursor, v0 or Claude Code and are about to post it publicly; later, agencies. Not for SRE teams running 10k-VU soak tests or API-only load testing — use k6 or Gatling for that.',
+      a: 'For solo founders and vibe-coders who shipped with Lovable, Bolt, Cursor, v0 or Claude Code and are about to post it publicly; later, agencies. Not for SRE teams running 10k-VU soak tests — use k6 or Gatling for that.',
     },
     {
       q: 'How long does a test take?',
-      a: 'A launch test takes about three minutes: a 30-second ramp to 40 visitors, a 2-minute hold, then ramp-down and report aggregation. Crowd and hybrid runs can hold longer.',
+      a: 'About 25 seconds. Drop your URL and LoadParty automatically runs a fast, tuned burst of real desktop and mobile Chromium visitors with zero configuration.',
     },
   ];
   return (
@@ -532,20 +583,19 @@ function FaqSection() {
 
 function FinalCta() {
   const { user } = useAuth();
-  const href = user ? '/app' : '/login?next=/app';
+  const href = user ? '/app' : '/';
   return (
     <section className="section">
       <div className="cta-band">
         <div>
           <h2>Find your breaking point before launch day.</h2>
           <p>
-            40 real visitors · different IPs · a report you can actually read. Free and open source;
-            a hosted launch test takes about three minutes.
+            Just drop a URL · real Chromium visitors · a report you can actually read in ~25 seconds.
           </p>
         </div>
         <div className="cta-band-actions">
           <Button to={href} variant="light" size="lg" icon={<ArrowRight size={16} />}>
-            Run a launch test
+            Test your URL
           </Button>
           <Button
             href={GITHUB_REPO}

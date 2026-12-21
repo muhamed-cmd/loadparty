@@ -503,6 +503,14 @@ export interface MetaResponse {
   };
   auth: { devAuth: boolean; github: boolean; privateMode?: boolean; devAuthCodeRequired?: boolean };
   demo: { enabled: boolean; visitors: number; holdSeconds: number; url?: string };
+  quickTest?: {
+    enabled: boolean;
+    requireDomainVerification: boolean;
+    allowAnonymous: boolean;
+    visitors: number;
+    holdSeconds: number;
+    rampSeconds: number;
+  };
   limits: { maxVisitorsGlobal: number; maxBodyBytes: number };
 }
 
@@ -529,7 +537,7 @@ export interface CreateDomainInput {
 
 export interface CreateTestInput {
   url: string;
-  profile: ProfileName;
+  profile?: ProfileName;
   visitors?: number;
   holdSeconds?: number;
   rampSeconds?: number;

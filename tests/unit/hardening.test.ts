@@ -356,5 +356,21 @@ describe('control-plane security, multi-probe progress & lease watchdog', () => 
     const afterJson = (await afterWatchdog.json()) as { run: { status: string; error?: string } };
     expect(afterJson.run.status).toBe('failed');
     expect(afterJson.run.error).toMatch(/lease expired|offline/i);
+
+    // Verify URL-only zero-setup POST /api/quick-test works anonymously with NO domain verification or parameters
+    const unverifiedUrl = `${fixture.url.replace('127.0.0.1', 'localhost')}`;
+    const quickRes = await fetch(`${srv.url}/api/quick-test`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: unverifiedUrl }),
+    });
+    expect(quickRes.status).toBe(201);
+    const quickData = (await quickRes.json()) as { run: { id: string; visibility: string } };
+    expect(quickData.run.id).toMatch(/^run_/);
+    expect(quickData.run.visibility).toBe('public');
+
+    // Anonymous caller can poll their quick-test run detail
+    const anonPoll = await fetch(`${srv.url}/api/runs/${quickData.run.id}`);
+    expect(anonPoll.status).toBe(200);
   });
 });

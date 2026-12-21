@@ -59,6 +59,7 @@ import {
   heartbeatProbe,
   listDomains,
   listRuns,
+  quickTestRateCheck,
   recordProgress,
   registerProbe,
   SchedulerError,
@@ -613,6 +614,45 @@ export function createApp(ctx: AppContext): Hono {
   });
 
   // ---- Runs ----
+  app.post('/api/quick-test', async (c) => {
+    const auth = resolveAuth(c, db, config);
+    const ip = clientIp(c, config);
+    if (config.privateMode && !auth.user) {
+      return errorJson(c, 401, 'PRIVATE_INSTANCE', 'Sign in with the owner account to run a test.');
+    }
+    if (!auth.user) {
+      if (!config.allowAnonymousQuickTest) {
+        return errorJson(c, 401, 'UNAUTHORIZED', 'Sign in to run a test.');
+      }
+      const rl = quickTestRateCheck(ctx, ip);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSeconds));
+        return errorJson(
+          c,
+          429,
+          'RATE_LIMITED',
+          `Please wait ${rl.retryAfterSeconds}s before starting another test.`,
+          { retryAfterSeconds: rl.retryAfterSeconds },
+        );
+      }
+    }
+    const body = await readJson<{ url?: string }>(c, config);
+    try {
+      const result = await createRun({
+        ctx,
+        user: auth.user,
+        input: { url: String(body.url ?? ''), profile: 'launch' },
+        quick: true,
+        clientIp: ip,
+      });
+      return c.json({ run: result.run }, 201);
+    } catch (err) {
+      if (err instanceof SchedulerError) return errorJson(c, err.status, err.code, err.message, err.details);
+      if (err instanceof SafetyError) return errorJson(c, err.status, err.code, err.message);
+      throw err;
+    }
+  });
+
   app.post('/api/tests', async (c) => {
     const auth = resolveAuth(c, db, config);
     if (!auth.user) return errorJson(c, 401, 'UNAUTHORIZED', 'Sign in to run a test.');
@@ -641,10 +681,12 @@ export function createApp(ctx: AppContext): Hono {
     const run = getRunById(ctx, c.req.param('id'));
     if (!run) return errorJson(c, 404, 'NOT_FOUND', 'Run not found.');
     const auth = resolveAuth(c, db, config);
-    if (!run.is_demo) {
+    if (config.privateMode) {
+      if (!auth.user || (run.user_id && auth.user.id !== run.user_id)) {
+        return errorJson(c, 404, 'NOT_FOUND', 'Run not found.');
+      }
+    } else if (!run.is_demo && run.user_id !== null) {
       if (!auth.user || auth.user.id !== run.user_id) return errorJson(c, 404, 'NOT_FOUND', 'Run not found.');
-    } else if (config.privateMode && !auth.user) {
-      return errorJson(c, 404, 'NOT_FOUND', 'Run not found.');
     }
     return c.json(buildRunDetail(ctx, run) as RunDetailResponse);
   });
@@ -653,10 +695,12 @@ export function createApp(ctx: AppContext): Hono {
     const run = getRunById(ctx, c.req.param('id'));
     if (!run) return errorJson(c, 404, 'NOT_FOUND', 'Run not found.');
     const auth = resolveAuth(c, db, config);
-    if (!run.is_demo) {
+    if (config.privateMode) {
+      if (!auth.user || (run.user_id && auth.user.id !== run.user_id)) {
+        return errorJson(c, 404, 'NOT_FOUND', 'Run not found.');
+      }
+    } else if (!run.is_demo && run.user_id !== null) {
       if (!auth.user || auth.user.id !== run.user_id) return errorJson(c, 404, 'NOT_FOUND', 'Run not found.');
-    } else if (config.privateMode && !auth.user) {
-      return errorJson(c, 404, 'NOT_FOUND', 'Run not found.');
     }
     if (!run.report_json) {
       return errorJson(c, 409, 'NOT_READY', 'The report is not ready yet.', { status: run.status });
@@ -666,9 +710,9 @@ export function createApp(ctx: AppContext): Hono {
 
   app.post('/api/runs/:id/abort', (c) => {
     const auth = resolveAuth(c, db, config);
-    if (!auth.user) return errorJson(c, 401, 'UNAUTHORIZED', 'Sign in first.');
+    if (config.privateMode && !auth.user) return errorJson(c, 401, 'UNAUTHORIZED', 'Sign in first.');
     try {
-      const run = abortRun(ctx, auth.user.id, c.req.param('id'));
+      const run = abortRun(ctx, auth.user?.id ?? null, c.req.param('id'));
       return c.json({ run });
     } catch (err) {
       if (err instanceof SchedulerError) return errorJson(c, err.status, err.code, err.message);

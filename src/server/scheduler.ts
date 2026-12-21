@@ -149,6 +149,14 @@ export function getMeta(ctx: SchedulerContext): MetaResponse {
       holdSeconds: ctx.config.demoHoldSeconds,
       url: ctx.config.demoEnabled ? `${ctx.config.publicUrl}/demo-site/` : undefined,
     },
+    quickTest: {
+      enabled: regions.length > 0,
+      requireDomainVerification: ctx.config.requireDomainVerification,
+      allowAnonymous: !ctx.config.privateMode && ctx.config.allowAnonymousQuickTest,
+      visitors: ctx.config.quickVisitors,
+      holdSeconds: ctx.config.quickHoldSeconds,
+      rampSeconds: ctx.config.quickRampSeconds,
+    },
     limits: { maxVisitorsGlobal: 1000, maxBodyBytes: 8 * 1024 * 1024 },
   };
 }
@@ -315,6 +323,8 @@ export interface CreateRunOptions {
   user: UserRow | null;
   input: CreateTestInput;
   demo?: boolean;
+  /** URL-only instant test mode: ignores manual knobs and uses fast server defaults. */
+  quick?: boolean;
   clientIp?: string;
 }
 
@@ -325,7 +335,7 @@ export interface CreateRunResult {
 }
 
 export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult> {
-  const { ctx, user, input, demo } = opts;
+  const { ctx, user, input, demo, quick } = opts;
   const { db, config } = ctx;
   const now = Date.now();
 
@@ -342,7 +352,7 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
   }
 
   const plan = user ? planByName(user.plan as 'free' | 'pro' | 'agency') : planByName('pro');
-  const profileName: ProfileName = (input.profile ?? 'launch') as ProfileName;
+  const profileName: ProfileName = quick ? 'launch' : ((input.profile ?? 'launch') as ProfileName);
   if (!['launch', 'scale', 'crowd'].includes(profileName)) {
     throw new SchedulerError('INVALID_INPUT', 'Unknown test profile.');
   }
@@ -395,33 +405,43 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     });
   }
 
-  if (!user) throw new SchedulerError('UNAUTHORIZED', 'Sign in to run a test.', 401);
+  if (!user) {
+    if (!quick || config.privateMode || !config.allowAnonymousQuickTest) {
+      throw new SchedulerError(
+        config.privateMode ? 'PRIVATE_INSTANCE' : 'UNAUTHORIZED',
+        config.privateMode ? 'Sign in with the owner account to run a test.' : 'Sign in to run a test.',
+        401,
+      );
+    }
+  }
 
-  const exemptMonthlyQuota = config.privateMode && isOwnerUser(config, user);
+  const exemptMonthlyQuota = !user || (config.privateMode && isOwnerUser(config, user));
 
   // Fast pre-flight quota checks (re-verified atomically inside persistRun).
-  const activeUserRuns = db
-    .prepare("SELECT COUNT(*) AS c FROM runs WHERE user_id = ? AND status IN ('queued','running','aggregating')")
-    .get(user.id) as { c: number };
-  const activeUserLimit = plan.name === 'free' ? 1 : 3;
-  if (activeUserRuns.c >= activeUserLimit) {
-    throw new SchedulerError(
-      'ACTIVE_RUN',
-      'You already have an active test. Wait for it to finish or abort it before starting another.',
-      409,
-    );
-  }
-  if (!exemptMonthlyQuota) {
-    const usedThisMonth = db
-      .prepare('SELECT COUNT(*) AS c FROM runs WHERE user_id = ? AND is_demo = 0 AND created_at >= ?')
-      .get(user.id, monthStart(now)) as { c: number };
-    if (usedThisMonth.c >= plan.maxTestsPerMonth) {
+  if (user) {
+    const activeUserRuns = db
+      .prepare("SELECT COUNT(*) AS c FROM runs WHERE user_id = ? AND status IN ('queued','running','aggregating')")
+      .get(user.id) as { c: number };
+    const activeUserLimit = plan.name === 'free' ? 1 : 3;
+    if (activeUserRuns.c >= activeUserLimit) {
       throw new SchedulerError(
-        'QUOTA',
-        `You've used all ${plan.maxTestsPerMonth} tests included in the ${plan.label} plan this month. Upgrade to run more, or use the open-source CLI locally.`,
-        429,
-        { plan: plan.name, limit: plan.maxTestsPerMonth, used: usedThisMonth.c },
+        'ACTIVE_RUN',
+        'You already have an active test. Wait for it to finish or abort it before starting another.',
+        409,
       );
+    }
+    if (!exemptMonthlyQuota) {
+      const usedThisMonth = db
+        .prepare('SELECT COUNT(*) AS c FROM runs WHERE user_id = ? AND is_demo = 0 AND created_at >= ?')
+        .get(user.id, monthStart(now)) as { c: number };
+      if (usedThisMonth.c >= plan.maxTestsPerMonth) {
+        throw new SchedulerError(
+          'QUOTA',
+          `You've used all ${plan.maxTestsPerMonth} tests included in the ${plan.label} plan this month. Upgrade to run more, or use the open-source CLI locally.`,
+          429,
+          { plan: plan.name, limit: plan.maxTestsPerMonth, used: usedThisMonth.c },
+        );
+      }
     }
   }
   const activeGlobal = db
@@ -449,7 +469,7 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
 
   // Requested regions.
   const availableRegions = [...new Set(probes.map((p) => p.region))].sort();
-  let requested = (input.regions ?? []).map((r) => String(r).toLowerCase()).filter(Boolean);
+  let requested = quick ? [] : (input.regions ?? []).map((r) => String(r).toLowerCase()).filter(Boolean);
   if (!requested.length) requested = availableRegions.slice(0, Math.max(1, plan.maxRegions));
   requested = [...new Set(requested)];
   if (requested.length > plan.maxRegions) {
@@ -470,38 +490,42 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
   }
   if (!requested.length) throw new SchedulerError('NO_PROBES', 'No probes are online.', 503);
 
-  // Ownership verification (re-checked at dispatch).
-  const row = db
-    .prepare('SELECT * FROM domains WHERE user_id = ? AND hostname = ?')
-    .get(user.id, hostname) as unknown as DomainRow | undefined;
+  // Ownership verification: skipped when config.requireDomainVerification is false (zero-setup URL-only default).
   let sandbox = false;
-  if (row) {
-    const verified = await verifyAndUpdateDomain(ctx, row);
-    if (!verified.verified) {
-      if (previewEligible(hostname)) {
-        sandbox = true;
-      } else {
-        throw new SchedulerError(
-          'DOMAIN_UNVERIFIED',
-          `We couldn't verify ${hostname} right now. Add the DNS TXT record, meta tag or /.well-known file and check verification again.`,
-          403,
-          { hostname, domainId: row.id },
-        );
+  if (config.requireDomainVerification) {
+    const row = user
+      ? (db
+          .prepare('SELECT * FROM domains WHERE user_id = ? AND hostname = ?')
+          .get(user.id, hostname) as unknown as DomainRow | undefined)
+      : undefined;
+    if (row) {
+      const verified = await verifyAndUpdateDomain(ctx, row);
+      if (!verified.verified) {
+        if (previewEligible(hostname)) {
+          sandbox = true;
+        } else {
+          throw new SchedulerError(
+            'DOMAIN_UNVERIFIED',
+            `We couldn't verify ${hostname} right now. Add the DNS TXT record, meta tag or /.well-known file and check verification again.`,
+            403,
+            { hostname, domainId: row.id },
+          );
+        }
       }
+    } else if (previewEligible(hostname)) {
+      sandbox = true;
+    } else {
+      throw new SchedulerError(
+        'DOMAIN_UNVERIFIED',
+        `Verify ${hostname} before running a test. Add it under Domains and publish the DNS TXT record, meta tag or /.well-known file.`,
+        403,
+        { hostname },
+      );
     }
-  } else if (previewEligible(hostname)) {
-    sandbox = true;
-  } else {
-    throw new SchedulerError(
-      'DOMAIN_UNVERIFIED',
-      `Verify ${hostname} before running a test. Add it under Domains and publish the DNS TXT record, meta tag or /.well-known file.`,
-      403,
-      { hostname },
-    );
   }
 
   if (sandbox) {
-    if ((input.visibility ?? 'private') === 'public') {
+    if (!quick && (input.visibility ?? 'private') === 'public') {
       throw new SchedulerError('SANDBOX_PRIVATE', 'Sandbox runs for unverified preview URLs are always private.');
     }
   }
@@ -513,13 +537,26 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     throw new SchedulerError('DOMAIN_ACTIVE', 'A test is already running for this domain. Wait for it to finish.', 409);
   }
 
+  if (sandbox) {
+    // Sandbox always uses one region.
+    requested = [requested[0]!];
+  }
+
+  const matching = probes.filter((p) => requested.includes(p.region));
+  const selected = orderProbesRoundRobin(matching, requested);
+  if (!selected.length) throw new SchedulerError('NO_PROBES', 'No probes are online in the requested regions.', 503);
+
+  const availableCap = selected.reduce((sumCap, p) => sumCap + Math.max(1, p.max_browsers || 40), 0);
+  const useFastDefaults =
+    !!quick || (input.visitors == null && input.holdSeconds == null && input.rampSeconds == null && !input.profile);
+
   // Resolve profile with plan + sandbox limits.
   let profile;
   let warnings: string[] = [];
   try {
     const ipModeInput =
-      input.ipMode && ['auto', 'probe', 'ipv6', 'crowd'].includes(input.ipMode) ? input.ipMode : undefined;
-    if (input.ipMode === 'byop') {
+      !quick && input.ipMode && ['auto', 'probe', 'ipv6', 'crowd'].includes(input.ipMode) ? input.ipMode : undefined;
+    if (!quick && input.ipMode === 'byop') {
       throw new SchedulerError(
         'BYOP_HOSTED',
         'BYOP proxies are supported in the open-source CLI. Hosted BYOP is coming later.',
@@ -536,20 +573,32 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     if (!plan.allowCustomIpMode && ipModeInput && ipModeInput !== 'auto') {
       throw new SchedulerError('PLAN_REQUIRED', 'Custom IP modes are a Founder feature.', 403);
     }
+    const defaultVisitors = useFastDefaults
+      ? Math.max(1, Math.min(config.quickVisitors, availableCap))
+      : PROFILE_DEFAULTS[profileName].visitors;
+    const defaultHold = useFastDefaults ? config.quickHoldSeconds : PROFILE_DEFAULTS[profileName].holdSeconds;
+    const defaultRamp = useFastDefaults ? config.quickRampSeconds : PROFILE_DEFAULTS[profileName].rampSeconds;
+
     const resolved = resolveProfile(
       profileName,
       {
-        visitors: parseVisitors(input.visitors, PROFILE_DEFAULTS[profileName].visitors),
-        rampSeconds:
-          input.rampSeconds != null
-            ? parseSeconds(input.rampSeconds, PROFILE_DEFAULTS[profileName].rampSeconds, 'Ramp')
-            : undefined,
-        holdSeconds:
-          input.holdSeconds != null
-            ? parseSeconds(input.holdSeconds, PROFILE_DEFAULTS[profileName].holdSeconds, 'Hold time')
-            : undefined,
+        visitors: quick ? defaultVisitors : parseVisitors(input.visitors, defaultVisitors),
+        rampSeconds: quick
+          ? defaultRamp
+          : input.rampSeconds != null
+            ? parseSeconds(input.rampSeconds, defaultRamp, 'Ramp')
+            : useFastDefaults
+              ? defaultRamp
+              : undefined,
+        holdSeconds: quick
+          ? defaultHold
+          : input.holdSeconds != null
+            ? parseSeconds(input.holdSeconds, defaultHold, 'Hold time')
+            : useFastDefaults
+              ? defaultHold
+              : undefined,
         mobileShare:
-          input.mobileShare != null && Number.isFinite(Number(input.mobileShare))
+          !quick && input.mobileShare != null && Number.isFinite(Number(input.mobileShare))
             ? Math.min(1, Math.max(0, Number(input.mobileShare)))
             : undefined,
         ipMode: profileName === 'crowd' ? 'crowd' : ipModeInput,
@@ -564,22 +613,19 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     throw err;
   }
 
-  if (sandbox) {
-    // Sandbox always uses one region.
-    requested = [requested[0]!];
-  }
-
-  const matching = probes.filter((p) => requested.includes(p.region));
-  const selected = orderProbesRoundRobin(matching, requested);
-  if (!selected.length) throw new SchedulerError('NO_PROBES', 'No probes are online in the requested regions.', 503);
-
-  const visibility: Visibility = sandbox ? 'private' : input.visibility === 'public' ? 'public' : 'private';
+  const visibility: Visibility = sandbox
+    ? 'private'
+    : !user
+      ? 'public'
+      : !quick && input.visibility === 'public'
+        ? 'public'
+        : 'private';
   return persistRun({
     ctx,
     user,
     plan,
     exemptMonthlyQuota,
-    input,
+    input: quick ? { url: input.url, profile: 'launch' } : input,
     profile,
     target,
     probes: selected,
@@ -712,29 +758,31 @@ function persistRun(args: PersistArgs): CreateRunResult {
       if (activeDemo.c >= config.demoMaxConcurrent) {
         throw new SchedulerError('DEMO_BUSY', 'The demo is busy right now. Try again in a few seconds.', 429);
       }
-    } else if (user) {
-      const activeUserRuns = db
-        .prepare("SELECT COUNT(*) AS c FROM runs WHERE user_id = ? AND status IN ('queued','running','aggregating')")
-        .get(user.id) as { c: number };
-      const activeUserLimit = plan.name === 'free' ? 1 : 3;
-      if (activeUserRuns.c >= activeUserLimit) {
-        throw new SchedulerError(
-          'ACTIVE_RUN',
-          'You already have an active test. Wait for it to finish or abort it before starting another.',
-          409,
-        );
-      }
-      if (!exemptMonthlyQuota) {
-        const usedThisMonth = db
-          .prepare('SELECT COUNT(*) AS c FROM runs WHERE user_id = ? AND is_demo = 0 AND created_at >= ?')
-          .get(user.id, monthStart(now)) as { c: number };
-        if (usedThisMonth.c >= plan.maxTestsPerMonth) {
+    } else {
+      if (user) {
+        const activeUserRuns = db
+          .prepare("SELECT COUNT(*) AS c FROM runs WHERE user_id = ? AND status IN ('queued','running','aggregating')")
+          .get(user.id) as { c: number };
+        const activeUserLimit = plan.name === 'free' ? 1 : 3;
+        if (activeUserRuns.c >= activeUserLimit) {
           throw new SchedulerError(
-            'QUOTA',
-            `You've used all ${plan.maxTestsPerMonth} tests included in the ${plan.label} plan this month. Upgrade to run more, or use the open-source CLI locally.`,
-            429,
-            { plan: plan.name, limit: plan.maxTestsPerMonth, used: usedThisMonth.c },
+            'ACTIVE_RUN',
+            'You already have an active test. Wait for it to finish or abort it before starting another.',
+            409,
           );
+        }
+        if (!exemptMonthlyQuota) {
+          const usedThisMonth = db
+            .prepare('SELECT COUNT(*) AS c FROM runs WHERE user_id = ? AND is_demo = 0 AND created_at >= ?')
+            .get(user.id, monthStart(now)) as { c: number };
+          if (usedThisMonth.c >= plan.maxTestsPerMonth) {
+            throw new SchedulerError(
+              'QUOTA',
+              `You've used all ${plan.maxTestsPerMonth} tests included in the ${plan.label} plan this month. Upgrade to run more, or use the open-source CLI locally.`,
+              429,
+              { plan: plan.name, limit: plan.maxTestsPerMonth, used: usedThisMonth.c },
+            );
+          }
         }
       }
       const activeGlobal = db
@@ -1083,11 +1131,15 @@ export function failJob(ctx: SchedulerContext, probe: ProbeRow, jobId: string, e
   return { ok: true };
 }
 
-export function abortRun(ctx: SchedulerContext, userId: string, runId: string): TestRunPublic {
-  const { db } = ctx;
+export function abortRun(ctx: SchedulerContext, userId: string | null, runId: string): TestRunPublic {
+  const { db, config } = ctx;
   const run = db.prepare('SELECT * FROM runs WHERE id = ?').get(runId) as unknown as RunRow | undefined;
   if (!run) throw new SchedulerError('NOT_FOUND', 'Run not found.', 404);
-  if (run.user_id !== userId) throw new SchedulerError('FORBIDDEN', 'You do not own this run.', 403);
+  if (run.user_id) {
+    if (!userId || run.user_id !== userId) throw new SchedulerError('FORBIDDEN', 'You do not own this run.', 403);
+  } else if (config.privateMode && !userId) {
+    throw new SchedulerError('FORBIDDEN', 'Sign in with the owner account first.', 403);
+  }
   if (!ACTIVE_STATUSES.includes(run.status as RunStatus)) return toRunPublic(run);
   const now = Date.now();
   db.prepare(
@@ -1380,6 +1432,32 @@ export function demoRateCheck(ctx: SchedulerContext, ip: string): { allowed: boo
 }
 const demoHits = new Map<string, number[]>();
 
+export function quickTestRateCheck(ctx: SchedulerContext, ip: string): { allowed: boolean; retryAfterSeconds: number } {
+  const windowMs = ctx.config.quickRateLimitSeconds * 1000;
+  if (windowMs <= 0) return { allowed: true, retryAfterSeconds: 0 };
+  const bucket = quickHits.get(ip);
+  const now = Date.now();
+  const hits = (bucket ?? []).filter((t) => now - t < windowMs);
+  if (hits.length >= 1) {
+    quickHits.set(ip, hits);
+    return { allowed: false, retryAfterSeconds: Math.ceil((windowMs - (now - hits[0]!)) / 1000) };
+  }
+  hits.push(now);
+  quickHits.set(ip, hits);
+  if (quickHits.size > 5000) {
+    for (const [k, v] of quickHits) {
+      if (!v.some((t) => now - t < windowMs)) quickHits.delete(k);
+    }
+  }
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+const quickHits = new Map<string, number[]>();
+
+export function resetQuickTestHits(): void {
+  quickHits.clear();
+}
+
 export function resetDemoHits(): void {
   demoHits.clear();
+  quickHits.clear();
 }

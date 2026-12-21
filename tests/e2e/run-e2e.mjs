@@ -36,10 +36,14 @@ const env = {
   ALLOW_PRIVATE_TARGETS: 'true',
   EGRESS_SOURCES: '127.0.0.1,::1',
   DEMO_ENABLED: 'true',
-  DEMO_VISITORS: '8',
+  DEMO_VISITORS: '6',
   DEMO_HOLD_SECONDS: '8',
   DEMO_RATE_LIMIT_SECONDS: '0',
   DEMO_MAX_CONCURRENT: '2',
+  QUICK_TEST_VISITORS: '6',
+  QUICK_TEST_HOLD_SECONDS: '8',
+  QUICK_TEST_RAMP_SECONDS: '2',
+  QUICK_TEST_RATE_LIMIT_SECONDS: '0',
   PROBE_LOCAL: 'true',
   PROBE_REGION: 'eu',
   PROBE_MAX_BROWSERS: '40',
@@ -96,45 +100,47 @@ try {
   page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(`console: ${m.text()}`); });
 
   // ---------------- Landing ----------------
-  console.log('\n1. Landing');
+  console.log('\n1. Landing (instant URL drop bar)');
   await page.goto(base + '/', { waitUntil: 'networkidle' });
   await page.waitForSelector('h1');
   const heroText = await page.locator('h1').first().innerText();
   check('hero headline renders', /first 40 visitors/i.test(heroText), heroText.trim());
+  check('hero instant URL input present', await page.locator('#hero-url').isVisible());
   check('demo CTA present', await page.getByRole('button', { name: /try the live demo/i }).isVisible());
   check('sample report link present', await page.getByRole('link', { name: /sample report/i }).first().isVisible());
   await noOverflow(page, 'Landing desktop');
   await page.screenshot({ path: join(artifacts, 'landing-desktop.png'), fullPage: false });
-  await page.screenshot({ path: join(shots, 'landing-desktop.png'), fullPage: false });
+  if (updateDocsShots) await page.screenshot({ path: join(shots, 'landing-desktop.png'), fullPage: false });
 
-  // ---------------- Demo run (no auth) ----------------
-  console.log('\n2. Live demo run (no signup)');
-  await page.getByRole('button', { name: /try the live demo/i }).click();
+  // ---------------- Instant URL-only test from Landing (no signup, no DNS, no params) ----------------
+  console.log('\n2. Instant URL-only test from Landing (no signup, zero setup)');
+  await page.fill('#hero-url', `${base}/demo-site/`);
+  await page.locator('.hero-url-form button[type=submit]').click();
   await page.waitForURL(/\/app\/runs\//, { timeout: 15_000 });
   const demoRunId = page.url().split('/app/runs/')[1].split(/[?#]/)[0];
-  check('demo navigates to live run', !!demoRunId, demoRunId);
+  check('URL drop navigates directly to live run', !!demoRunId, demoRunId);
   await page.getByRole('link', { name: /view full report/i }).first().waitFor({ timeout: 90_000 });
   await page.screenshot({ path: join(artifacts, 'live-run.png') });
   await page.getByRole('link', { name: /view full report/i }).first().click();
   await page.waitForURL(/\/r\//, { timeout: 20_000 });
   await page.waitForLoadState('networkidle');
   const demoReportText = await page.locator('body').innerText();
-  check('demo report renders verdict', /PASS|FAIL|INCONCLUSIVE|CAVEATS/i.test(demoReportText));
-  check('demo report contains fix prompts', /Paste into|Copy prompt|fix/i.test(demoReportText));
-  check('demo report contains method/honesty section', /What this test|doesn't prove|does not prove/i.test(demoReportText));
-  await noOverflow(page, 'Demo report desktop');
+  check('instant report renders verdict', /PASS|FAIL|INCONCLUSIVE|CAVEATS/i.test(demoReportText));
+  check('instant report contains fix prompts', /Paste into|Copy prompt|fix/i.test(demoReportText));
+  check('instant report contains method/honesty section', /What this test|doesn't prove|does not prove/i.test(demoReportText));
+  await noOverflow(page, 'Instant report desktop');
   await page.screenshot({ path: join(artifacts, 'report-demo-desktop.png') });
-  await page.screenshot({ path: join(shots, 'report-desktop.png') });
+  if (updateDocsShots) await page.screenshot({ path: join(shots, 'report-desktop.png') });
   const demoReportUrl = page.url();
-  check('demo report URL is shareable path', /\/r\/[A-Za-z0-9_-]+$/.test(new URL(demoReportUrl).pathname), new URL(demoReportUrl).pathname);
+  check('instant report URL is shareable path', /\/r\/[A-Za-z0-9_-]+$/.test(new URL(demoReportUrl).pathname), new URL(demoReportUrl).pathname);
 
   // Sample report page
   await page.goto(base + '/sample', { waitUntil: 'networkidle' });
   const sampleText = await page.locator('body').innerText();
   check('sample report page renders', sampleText.length > 1000 && /LoadParty/i.test(sampleText));
 
-  // ---------------- Login + dashboard ----------------
-  console.log('\n3. Auth + dashboard + domain verification');
+  // ---------------- Login + URL-only Dashboard ----------------
+  console.log('\n3. Auth + zero-parameter URL-only Dashboard');
   await page.goto(base + '/login', { waitUntil: 'networkidle' });
   await page.fill('#login-email', 'founder@e2e.test');
   await page.fill('#login-name', 'E2E Founder');
@@ -142,36 +148,23 @@ try {
   await page.waitForURL(/\/app$/, { timeout: 15_000 });
   await page.getByRole('heading', { name: /run a launch test/i }).waitFor({ timeout: 15_000 });
   check('login lands on dashboard', true);
+  const noControlKnobs =
+    (await page.locator('#visitors').count()) === 0 &&
+    (await page.locator('#hold').count()) === 0 &&
+    (await page.locator('#ramp').count()) === 0 &&
+    (await page.locator('.region-chip').count()) === 0 &&
+    (await page.getByRole('button', { name: /^domains$/i }).count()) === 0;
+  check('all technical control parameters and Domains setup tab removed', noControlKnobs);
   await page.screenshot({ path: join(artifacts, 'dashboard-new-test.png') });
-  await page.screenshot({ path: join(shots, 'dashboard.png') });
+  if (updateDocsShots) await page.screenshot({ path: join(shots, 'dashboard.png') });
 
-  // Domains tab: add + verify localhost via dev well-known route.
-  await page.getByRole('button', { name: /^domains$/i }).click();
-  await page.waitForSelector('#domain-input');
-  await page.fill('#domain-input', `${base}/demo-site/`);
-  await page.getByRole('button', { name: /add domain/i }).click();
-  await page.getByText('localhost', { exact: false }).first().waitFor({ timeout: 10_000 });
-  await page.getByRole('button', { name: /^verify$/i }).first().click();
-  await page.getByRole('button', { name: /check verification/i }).click();
-  await page.locator('.pill', { hasText: /^Verified$/ }).first().waitFor({ timeout: 15_000 });
-  check('domain added and verified via UI', true);
-  await page.screenshot({ path: join(artifacts, 'domains-verified.png') });
-
-  // ---------------- Launch test via UI ----------------
-  console.log('\n4. Launch test (6 real browsers)');
-  await page.getByRole('button', { name: /^new test$/i }).click();
+  // ---------------- Launch test via URL-only Dashboard ----------------
+  console.log('\n4. Dashboard URL-only launch test (6 real browsers)');
   await page.fill('#test-url', `${base}/demo-site/`);
-  await page.getByText(/is a verified domain/i).waitFor({ timeout: 10_000 });
-  await page.fill('#visitors', '6');
-  await page.fill('#hold', '8');
-  await page.getByRole('button', { name: /advanced/i }).click();
-  await page.fill('#ramp', '3');
-  await page.fill('#label', 'E2E launch check');
-  await page.locator('.region-chip', { hasText: /^eu/i }).first().click();
-  await page.getByRole('button', { name: /start launch test/i }).click();
+  await page.getByRole('button', { name: /^test site$/i }).click();
   await page.waitForURL(/\/app\/runs\//, { timeout: 15_000 });
   const runId = page.url().split('/app/runs/')[1].split(/[?#]/)[0];
-  check('launch test started from dashboard', !!runId, runId);
+  check('launch test started by dropping URL alone', !!runId, runId);
   await page.getByRole('link', { name: /view full report/i }).first().waitFor({ timeout: 90_000 });
   await page.screenshot({ path: join(artifacts, 'live-run-auth.png') });
   await page.getByRole('link', { name: /view full report/i }).first().click();
@@ -189,8 +182,7 @@ try {
   console.log('\n5. Runs history + visibility');
   await page.goto(base + '/app', { waitUntil: 'networkidle' });
   await page.getByRole('button', { name: /^runs$/i }).click();
-  await page.getByText('E2E launch check', { exact: false }).first().waitFor({ timeout: 10_000 });
-  const runCard = page.locator('.run-card', { hasText: 'E2E launch check' }).first();
+  const runCard = page.locator('.run-card').first();
   await runCard.waitFor({ timeout: 10_000 });
   const makePublic = runCard.getByRole('button', { name: /^public$/i });
   if (await makePublic.count()) await makePublic.click();

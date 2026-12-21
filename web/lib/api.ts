@@ -120,6 +120,11 @@ export const api = {
   deleteToken: (id: string) => request<{ ok: boolean }>(`/api/tokens/${enc(id)}`, { method: 'DELETE' }),
 
   // Runs
+  quickTest: (url: string) =>
+    request<CreateTestResponse>('/api/quick-test', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
   createTest: (input: CreateTestInput) =>
     request<CreateTestResponse>('/api/tests', { method: 'POST', body: JSON.stringify(input) }),
   runs: (limit = 50, signal?: AbortSignal) =>

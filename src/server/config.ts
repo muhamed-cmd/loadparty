@@ -45,6 +45,14 @@ export interface Config {
   demoTargetUrl?: string;
   /** Egress sources used ONLY for demo runs (e.g. 127.0.0.1,::1 on a private instance whose public probe has no pool). */
   demoEgressSources: string[];
+  /** When false (default), users can drop any URL and run a test immediately without DNS/meta/.well-known setup. */
+  requireDomainVerification: boolean;
+  /** Allow anonymous visitors on non-private instances to trigger quick URL-only tests. */
+  allowAnonymousQuickTest: boolean;
+  quickVisitors: number;
+  quickHoldSeconds: number;
+  quickRampSeconds: number;
+  quickRateLimitSeconds: number;
   maxActiveTests: number;
   testDeadlineGraceMs: number;
   probeStaleMs: number;
@@ -116,6 +124,9 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   const crowdProvider: Config['crowdProvider'] =
     crowdRaw === 'gcp' ? 'gcp' : crowdRaw === 'vultr' ? 'vultr' : 'none';
 
+  const requireDomainVerification = bool(process.env.REQUIRE_DOMAIN_VERIFICATION, false);
+  const allowAnonymousQuickTest = bool(process.env.ALLOW_ANONYMOUS_QUICK_TEST, !privateMode);
+
   const cfg: Config = {
     port,
     host,
@@ -171,6 +182,12 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     demoIpMode,
     demoTargetUrl: process.env.DEMO_TARGET_URL?.trim() || undefined,
     demoEgressSources,
+    requireDomainVerification,
+    allowAnonymousQuickTest,
+    quickVisitors: Math.max(4, Math.min(40, int(process.env.QUICK_TEST_VISITORS, 20))),
+    quickHoldSeconds: Math.max(8, Math.min(90, int(process.env.QUICK_TEST_HOLD_SECONDS, 15))),
+    quickRampSeconds: Math.max(0, Math.min(30, int(process.env.QUICK_TEST_RAMP_SECONDS, 4))),
+    quickRateLimitSeconds: Math.max(0, int(process.env.QUICK_TEST_RATE_LIMIT_SECONDS, 15)),
     maxActiveTests: Math.max(1, int(process.env.MAX_ACTIVE_TESTS, 6)),
     testDeadlineGraceMs: Math.max(10_000, int(process.env.TEST_DEADLINE_GRACE_MS, 30_000)),
     probeStaleMs: Math.max(5_000, int(process.env.PROBE_STALE_MS, 20_000)),
@@ -179,6 +196,9 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     brand: BRAND,
   };
   const merged: Config = { ...cfg, ...overrides };
+  if (merged.privateMode && overrides.allowAnonymousQuickTest === undefined) {
+    merged.allowAnonymousQuickTest = false;
+  }
   if (overrides.demoIpMode === undefined) {
     const eff = merged.demoEgressSources.length ? merged.demoEgressSources : merged.egressSources;
     merged.demoIpMode = process.env.DEMO_IP_MODE === 'crowd' || eff.length > 1 ? 'crowd' : 'auto';
