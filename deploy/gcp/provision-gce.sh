@@ -148,8 +148,8 @@ case "${ACTION}" in
     echo "  Service acct: ${SA_EMAIL} (logging.logWriter + monitoring.metricWriter)"
     echo "================================================================"
 
-    echo "==> 1. Ensure Compute Engine & IAP TCP forwarding APIs are enabled"
-    run_or_print gcloud services enable compute.googleapis.com iap.googleapis.com \
+    echo "==> 1. Ensure Compute Engine, IAM & IAP TCP forwarding APIs are enabled"
+    run_or_print gcloud services enable compute.googleapis.com iam.googleapis.com iap.googleapis.com \
       --project="${PROJECT_ID}" --quiet
 
     echo "==> 2. Ensure least-privilege VM service account exists"
@@ -162,11 +162,28 @@ case "${ACTION}" in
     fi
 
     for ROLE in roles/logging.logWriter roles/monitoring.metricWriter; do
-      run_or_print gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-        --member="serviceAccount:${SA_EMAIL}" \
-        --role="${ROLE}" \
-        --format="none" \
-        --quiet
+      if [[ "${DRY_RUN}" == "true" ]]; then
+        run_or_print gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+          --member="serviceAccount:${SA_EMAIL}" \
+          --role="${ROLE}" \
+          --format="none" \
+          --quiet
+      else
+        for ATTEMPT in 1 2 3 4 5; do
+          if CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+            --member="serviceAccount:${SA_EMAIL}" \
+            --role="${ROLE}" \
+            --format="none" \
+            --quiet; then
+            break
+          fi
+          if [[ "${ATTEMPT}" -eq 5 ]]; then
+            echo "ERROR: Failed to bind ${ROLE} to ${SA_EMAIL} after 5 attempts." >&2
+            exit 1
+          fi
+          sleep 3
+        done
+      fi
     done
 
     echo "==> 3. Ensure VPC firewall rule allows Google Cloud IAP (35.235.240.0/20 -> tcp:22,tcp:4310)"
