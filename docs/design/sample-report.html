@@ -1,0 +1,487 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Launch Report — northstar.studio · Crowdload (sample)</title>
+<style>
+  :root{
+    --ink:#0d1526; --ink-2:#263248; --muted:#5d6879; --faint:#8b95a6;
+    --line:#e5e8ef; --line-2:#eef0f5; --bg:#f4f5f9; --card:#ffffff;
+    --brand:#6254f5; --brand-2:#8f83ff; --brand-soft:#efedff;
+    --green:#0e9a63; --green-soft:#e6f7ef; --green-line:#bfead5;
+    --amber:#b87500; --amber-soft:#fff4dc; --amber-line:#f3ddae;
+    --red:#cf3d3d; --red-soft:#fdecec; --red-line:#f3c6c6;
+    --blue:#2563eb; --blue-soft:#eaf1ff;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+  a{color:var(--brand);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .wrap{max-width:1060px;margin:0 auto;padding:0 20px 64px}
+  /* top bar */
+  .topbar{position:sticky;top:0;z-index:20;background:rgba(244,245,249,.88);backdrop-filter:blur(10px);border-bottom:1px solid var(--line);margin:0 0 22px;padding:11px 20px;width:100%}
+  .topbar-in{max-width:1020px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  .brand{display:flex;align-items:center;gap:9px;font-weight:750;font-size:16px;letter-spacing:-.01em}
+  .brand .mark{width:26px;height:26px;border-radius:8px;background:linear-gradient(135deg,#6254f5,#9b90ff);display:grid;place-items:center;color:#fff;font-size:13px;font-weight:800}
+  .top-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .sample-chip{font-size:11.5px;font-weight:700;letter-spacing:.02em;color:#6b5200;background:var(--amber-soft);border:1px solid var(--amber-line);padding:3px 8px;border-radius:99px}
+  .btn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:#fff;border-radius:9px;padding:7px 11px;font-size:12.5px;font-weight:650;color:var(--ink);cursor:pointer;font-family:inherit}
+  .btn:hover{border-color:#c9c3ff}
+  .btn svg{width:14px;height:14px}
+  .btn.primary{background:var(--ink);color:#fff;border-color:var(--ink)}
+  /* hero */
+  .hero{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:24px 26px 22px;box-shadow:0 1px 2px rgba(13,21,38,.04);position:relative;overflow:hidden;margin-bottom:16px}
+  .hero:before{content:"";position:absolute;left:0;top:0;bottom:0;width:5px;background:linear-gradient(180deg,var(--amber),#f0b23a)}
+  .hero-top{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+  .verdict{display:inline-flex;align-items:center;gap:7px;background:var(--amber-soft);color:#744d00;border:1px solid var(--amber-line);padding:5px 10px;border-radius:99px;font-size:12px;font-weight:750;letter-spacing:.02em}
+  .verdict .d{width:7px;height:7px;border-radius:99px;background:#d9930a}
+  .meta{font-size:12px;color:var(--muted);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+  .meta .sep{color:#c3c9d4}
+  h1{font-size:clamp(24px,3.2vw,34px);line-height:1.13;letter-spacing:-.028em;margin:0 0 10px;font-weight:760;max-width:880px}
+  h1 em{font-style:normal;color:#9a6a00;background:linear-gradient(180deg,transparent 62%,#ffecb8 62%)}
+  .lede{color:var(--ink-2);max-width:820px;margin:0 0 16px;font-size:14.5px}
+  .chips{display:flex;gap:7px;flex-wrap:wrap}
+  .chip{font-size:11.5px;color:#3d485b;background:#f5f6fa;border:1px solid var(--line);border-radius:99px;padding:4px 9px;font-weight:600;white-space:nowrap}
+  .chip b{font-weight:750;color:var(--ink)}
+  .chip.g{background:var(--green-soft);border-color:var(--green-line);color:#0a5f3d}
+  .chip.a{background:var(--amber-soft);border-color:var(--amber-line);color:#6b4900}
+  /* KPI grid */
+  .kpis{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;margin-bottom:16px}
+  @media(max-width:900px){.kpis{grid-template-columns:repeat(3,1fr)}}
+  @media(max-width:560px){.kpis{grid-template-columns:repeat(2,1fr)}}
+  .kpi{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 13px 11px;min-width:0}
+  .kpi .k{font-size:10.5px;text-transform:uppercase;letter-spacing:.065em;color:var(--muted);font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .kpi .v{font-size:23px;font-weight:770;letter-spacing:-.02em;margin-top:3px;font-variant-numeric:tabular-nums;line-height:1.1}
+  .kpi .v small{font-size:12.5px;font-weight:650;color:var(--muted);letter-spacing:0}
+  .kpi .s{font-size:11px;color:var(--muted);margin-top:3px;line-height:1.3}
+  .kpi .s b{font-weight:700;color:var(--ink-2)}
+  .kpi.bad{border-top:3px solid #e3a122}
+  .kpi.ok{border-top:3px solid #34b37f}
+  .kpi.neutral{border-top:3px solid #b9c0cd}
+  /* generic card */
+  .card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px 22px;margin-bottom:16px;box-shadow:0 1px 2px rgba(13,21,38,.035)}
+  .card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap}
+  h2{font-size:17px;letter-spacing:-.015em;margin:0 0 2px;font-weight:740}
+  .card-sub{font-size:12.5px;color:var(--muted);margin:0}
+  .section-kicker{font-size:10.5px;text-transform:uppercase;letter-spacing:.08em;font-weight:750;color:var(--brand);margin:0 0 4px}
+  .grid-2{display:grid;grid-template-columns:1.1fr .9fr;gap:16px;align-items:start}
+  @media(max-width:820px){.grid-2{grid-template-columns:1fr}}
+  /* chart */
+  .chart-wrap{position:relative;margin:2px 0 4px}
+  .chart-legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11.5px;color:var(--muted);margin-top:8px;align-items:center}
+  .chart-legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px}
+  .chart-legend .ln{display:inline-block;width:14px;height:2.5px;border-radius:2px;margin-right:5px;vertical-align:middle}
+  svg.chart{width:100%;height:auto;display:block;overflow:visible}
+  .chart-note{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .note-pill{font-size:11.5px;border-radius:8px;padding:4px 8px;background:#f7f8fb;border:1px solid var(--line-2);color:#3f4a5d}
+  .note-pill b{font-weight:750;color:var(--ink)}
+  /* findings */
+  .finding{border:1px solid var(--line);border-radius:13px;padding:14px 15px;margin-top:10px;background:#fff}
+  .finding:first-of-type{margin-top:0}
+  .finding.high{border-left:4px solid #e0a01d}
+  .finding.medium{border-left:4px solid #8d9ab0}
+  .finding.low{border-left:4px solid #c9d0db}
+  .f-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px}
+  .f-title{font-weight:730;font-size:14.5px;letter-spacing:-.01em}
+  .sev{font-size:10px;text-transform:uppercase;letter-spacing:.07em;font-weight:800;padding:2px 7px;border-radius:99px}
+  .sev.high{background:#fff0cf;color:#775000}
+  .sev.medium{background:#edf0f5;color:#4d5a6e}
+  .sev.low{background:#f2f4f7;color:#647085}
+  .f-body{font-size:13.2px;color:var(--ink-2);line-height:1.5}
+  .f-body p{margin:0 0 7px}
+  .f-evidence{font-family:var(--mono);font-size:11.5px;color:#4a5568;background:#f7f8fb;border:1px solid var(--line-2);border-radius:7px;padding:6px 8px;margin:7px 0}
+  .f-fix{display:block;font-size:12.8px;color:#243047;background:#f6fbf8;border:1px solid #d9f0e5;border-radius:8px;padding:7px 9px;margin-top:7px;line-height:1.5}
+  .f-fix b{color:#0b6a45;font-weight:750;margin-right:3px}
+  .f-fix code{font-size:11.5px}
+  .f-meta{font-size:11.5px;color:var(--muted);margin-top:7px;display:flex;gap:12px;flex-wrap:wrap}
+  .f-prompt{margin-top:8px;background:#101827;color:#e7ebf3;border-radius:9px;padding:8px 10px;font-family:var(--mono);font-size:11px;line-height:1.45;white-space:pre-wrap}
+  .f-prompt b{display:block;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;color:#9eabc2;font-size:9px;text-transform:uppercase;letter-spacing:.07em;margin-bottom:3px;font-weight:750}
+  /* tables */
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th{text-align:left;font-size:10.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:700;padding:7px 8px;border-bottom:1px solid var(--line)}
+  td{padding:8px 8px;border-bottom:1px solid var(--line-2);vertical-align:middle}
+  tr:last-child td{border-bottom:0}
+  td.r,th.r{text-align:right;font-variant-numeric:tabular-nums;font-family:var(--mono);font-size:12px}
+  td.name{font-weight:650}
+  .pill{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:750;border-radius:99px;padding:2px 7px}
+  .pill.g{background:var(--green-soft);color:#0a5f3d}
+  .pill.a{background:var(--amber-soft);color:#6b4900}
+  .pill.r{background:var(--red-soft);color:#8f2323}
+  .pill.n{background:#f1f3f7;color:#4d5a6e}
+  /* split bars */
+  .bar-row{display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px dashed var(--line-2)}
+  .bar-row:last-child{border-bottom:0}
+  .bar-label{width:112px;font-size:12.5px;color:var(--ink-2);font-weight:600;flex-shrink:0}
+  .bar-track{flex:1;height:9px;background:#eef0f5;border-radius:99px;overflow:hidden;display:flex}
+  .bar-fill{height:100%;display:block}
+  .bar-val{width:76px;text-align:right;font-family:var(--mono);font-size:11.5px;color:var(--muted);flex-shrink:0}
+  .legend{display:flex;gap:12px;font-size:11px;color:var(--muted);margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px}
+  /* mini site preview */
+  .preview{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#fff}
+  .preview-bar{display:flex;align-items:center;gap:6px;padding:7px 9px;background:#f7f8fb;border-bottom:1px solid var(--line-2)}
+  .dot{width:8px;height:8px;border-radius:99px;background:#d5dae3}
+  .url{flex:1;font-family:var(--mono);font-size:10.5px;color:#5d6879;background:#fff;border:1px solid var(--line-2);border-radius:6px;padding:3px 7px;margin-left:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mock{padding:16px 16px 14px;background:linear-gradient(160deg,#f7f5ff,#eef6ff 55%,#f6fbf8);height:210px;position:relative;overflow:hidden}
+  .mock:after{content:"Illustrative preview";position:absolute;right:8px;bottom:6px;font-size:9.5px;color:#8b95a6;letter-spacing:.03em;text-transform:uppercase}
+  .mock-nav{display:flex;gap:8px;align-items:center;margin-bottom:16px}
+  .mock-logo{width:18px;height:18px;border-radius:5px;background:#6254f5}
+  .mock-nav span{height:6px;border-radius:3px;background:#cfd5e2;display:block}
+  .mock h4{font-size:20px;line-height:1.1;letter-spacing:-.025em;margin:0 0 5px;max-width:250px;color:#172036}
+  .mock p{font-size:9.5px;color:#5d6879;margin:0 0 9px;max-width:230px}
+  .mock-btn{display:inline-block;background:#0d1526;color:#fff;font-size:8.5px;font-weight:700;padding:5px 9px;border-radius:5px}
+  .mock-card{position:absolute;right:16px;top:46px;width:118px;height:132px;background:#fff;border:1px solid #e3e7ef;border-radius:10px;box-shadow:0 8px 20px rgba(30,40,80,.10);padding:9px}
+  .mock-card .img{height:58px;border-radius:6px;background:linear-gradient(135deg,#c8bfff,#9cc9ff 55%,#a9efd3)}
+  .mock-card .l1{height:6px;width:80%;background:#dfe3ec;border-radius:3px;margin-top:8px}
+  .mock-card .l2{height:5px;width:55%;background:#eaedf3;border-radius:3px;margin-top:5px}
+  /* provenance */
+  .prov{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:680px){.prov{grid-template-columns:1fr}}
+  .prov-box{border:1px solid var(--line);border-radius:12px;padding:12px 13px;background:#fbfbfd}
+  .prov-box h3{font-size:12.5px;margin:0 0 6px;font-weight:740}
+  .prov-box ul{margin:0;padding-left:16px;font-size:12.4px;color:var(--ink-2);line-height:1.55}
+  .prov-box li{margin-bottom:3px}
+  .prov-box.bad{background:#fffaf0;border-color:var(--amber-line)}
+  .prov-box.good{background:#f7fbf9;border-color:var(--green-line)}
+  /* footer */
+  .cta{background:linear-gradient(135deg,#0e1726,#1b2440);color:#fff;border-radius:18px;padding:22px 24px;display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap;margin-bottom:16px}
+  .cta h2{color:#fff;margin-bottom:3px}
+  .cta p{color:#b9c2d6;font-size:12.5px;margin:0;max-width:560px}
+  .cta .btn{background:#fff;color:#0e1726;border-color:#fff}
+  .cta .btn.ghost{background:transparent;color:#fff;border-color:rgba(255,255,255,.28)}
+  .foot{font-size:11.5px;color:var(--muted);line-height:1.55}
+  .foot a{color:#4b5b76}
+  .small{font-size:11.5px;color:var(--muted)}
+  .mt{margin-top:12px}
+  .ev-marker{font-family:var(--mono);font-size:10.5px;color:#8f2323;background:var(--red-soft);border-radius:4px;padding:1px 4px}
+  .table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+  @media(max-width:560px){
+    .wrap{padding:0 12px 48px}
+    .topbar{margin:0 0 18px;width:100%;padding:10px 12px}
+    .brand{font-size:14px}
+    .sample-chip{font-size:10px}
+    .btn{padding:6px 8px;font-size:11.5px}
+    .hero{padding:18px 16px 16px}
+    h1{font-size:25px}
+    .lede{font-size:13.5px}
+    .card{padding:16px 14px}
+    .kpis{gap:8px}
+    .kpi{padding:10px}
+    .kpi .v{font-size:20px}
+    .chart-legend{gap:8px;font-size:10.5px}
+    table{font-size:11px}
+    th{font-size:9px;letter-spacing:.03em}
+    td,th{padding:6px 4px}
+    td.r,th.r{font-size:10.5px}
+    .bar-label{width:88px;font-size:11.5px}
+    .bar-val{width:64px;font-size:10.5px}
+    .f-evidence{overflow-wrap:anywhere}
+    .cta{padding:18px 16px}
+  }
+  @media print{
+    body{background:#fff}.topbar{position:static;background:#fff}.btn{display:none}.card,.hero,.kpi{box-shadow:none;break-inside:avoid}.cta{background:#fff;color:#0e1726;border:1px solid var(--line)}.cta h2,.cta p{color:#0e1726}.wrap{padding:0}
+  }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="topbar-in">
+    <div class="brand"><span class="mark">CL</span> Crowdload <span class="sample-chip">Sample report · illustrative data</span></div>
+    <div class="top-right">
+      <button class="btn" type="button" onclick="window.print()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9V2h12v7M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2M6 14h12v8H6z"/></svg> Print / PDF</button>
+      <button class="btn primary" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/></svg> Share report</button>
+    </div>
+  </div>
+</div>
+
+<div class="wrap">
+  <!-- HERO -->
+  <section class="hero">
+    <div class="hero-top">
+      <span class="verdict"><span class="d"></span> PASS WITH CAVEATS</span>
+      <span class="meta"><span>northstar.studio</span><span class="sep">·</span><span>Dec 17, 2026, 14:32 UTC</span><span class="sep">·</span><span>Launch test · Crowd mode</span></span>
+    </div>
+    <h1>Your site held at 40 visitors. <em>The availability widget and mobile hero are launch risks.</em></h1>
+    <p class="lede">All 168 sessions loaded the page across 40 unique IPv4s and 3 regions. But <b>117 of 168 calls to <code>/api/availability</code> failed</b> once ~28 visitors were active, and mobile LCP is <b>3.9s</b> because the hero is a 1.8 MB PNG. Both are fixable before you post.</p>
+    <div class="chips">
+      <span class="chip"><b>40</b> concurrent visitors</span>
+      <span class="chip"><b>168</b> browser sessions</span>
+      <span class="chip g"><b>40/40</b> unique IPv4s</span>
+      <span class="chip"><b>3</b> regions · EU / US / APAC</span>
+      <span class="chip"><b>70/30</b> desktop / mobile-emulated</span>
+      <span class="chip a">Indicative · 1 run</span>
+    </div>
+  </section>
+
+  <!-- KPIS -->
+  <section class="kpis" aria-label="Headline metrics">
+    <div class="kpi ok"><div class="k">Page availability</div><div class="v">168<small>/168</small></div><div class="s">HTML loaded · 0 failed navigations</div></div>
+    <div class="kpi bad"><div class="k">p95 TTFB</div><div class="v">1.28<small>s</small></div><div class="s">p50 0.38s · p99 2.94s</div></div>
+    <div class="kpi bad"><div class="k">Mobile LCP <small>p75</small></div><div class="v">3.9<small>s</small></div><div class="s">desktop 1.9s · target &lt;2.5s</div></div>
+    <div class="kpi ok"><div class="k">CLS <small>p75</small></div><div class="v">0.06</div><div class="s">good · target &lt;0.10</div></div>
+    <div class="kpi bad"><div class="k">Failed requests</div><div class="v">1.8<small>%</small></div><div class="s">177 of 9,842 · 117 on one API</div></div>
+    <div class="kpi neutral"><div class="k">Unique source IPs</div><div class="v">40<small>/40</small></div><div class="s">IPv4 · 2 ASNs · 3 regions</div></div>
+  </section>
+
+  <!-- CONCURRENCY CHART + REGION -->
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <p class="section-kicker">Load curve</p>
+        <h2>Where it bent</h2>
+        <p class="card-sub">p95 TTFB roughly quadruples as active visitors climb; availability API errors begin at ~28 concurrent visitors.</p>
+      </div>
+      <div class="chart-legend">
+        <span><i style="background:#d9d4ff"></i>Active visitors</span>
+        <span><span class="ln" style="background:#6254f5"></span>p95 TTFB</span>
+        <span><i style="background:#e5a01c;border-radius:99px"></i>Errors begin</span>
+      </div>
+    </div>
+    <div class="chart-wrap"><svg id="curve" class="chart" viewBox="0 0 880 280" role="img" aria-label="Active visitors and p95 TTFB over time; errors begin around 22 concurrent visitors"></svg></div>
+    <div class="chart-note">
+      <span class="note-pill"><b>0–20 visitors:</b> p95 TTFB 0.32–0.55s</span>
+      <span class="note-pill"><b>20–30 visitors:</b> 0.55–0.86s · 429s begin ≈28</span>
+      <span class="note-pill"><b>30–40 visitors:</b> 0.86–1.30s · API errors up to 2.0%</span>
+      <span class="note-pill"><b>Cold cohort (first 5):</b> p95 2.1s vs warm 1.2s</span>
+    </div>
+  </section>
+
+  <div class="grid-2">
+    <section class="card">
+      <div class="card-head">
+        <div><p class="section-kicker">What broke</p><h2>Failed requests</h2><p class="card-sub">177 failures out of 9,842 requests across 168 sessions.</p></div>
+      </div>
+      <div class="table-wrap"><table aria-label="Failed request breakdown">
+        <thead><tr><th>Failure</th><th>Endpoint / source</th><th class="r">Count</th><th>Pattern</th></tr></thead>
+        <tbody>
+          <tr><td><span class="pill a">429</span> rate limited</td><td><code>GET /api/availability</code></td><td class="r">71</td><td>starts at ~28 visitors</td></tr>
+          <tr><td><span class="pill r">500</span> server error</td><td><code>GET /api/availability</code></td><td class="r">46</td><td>starts at ~34 visitors</td></tr>
+          <tr><td><span class="pill n">network</span> timeout</td><td>Chat widget (third party)</td><td class="r">60</td><td>spread across run</td></tr>
+        </tbody>
+      </table></div>
+      <p class="small mt">The page itself never failed to load. All 168 HTML documents returned 200. The damage is concentrated in one dynamic call the page makes on load.</p>
+      <div class="f-evidence">/api/availability: 168 calls → 51 ok · 71 × 429 · 46 × 500<br>First 429 at 00:21 into the run (≈28 active visitors)</div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div><p class="section-kicker">By region</p><h2>Latency &amp; experience</h2><p class="card-sub">20 EU / 12 US / 8 APAC concurrent visitors.</p></div>
+      </div>
+      <div class="table-wrap"><table aria-label="Regional results">
+        <thead><tr><th>Region</th><th class="r">Visitors</th><th class="r">p95 TTFB</th><th class="r">Mobile LCP</th><th class="r">Failed</th></tr></thead>
+        <tbody>
+          <tr><td class="name">EU</td><td class="r">20</td><td class="r">0.72s</td><td class="r">3.6s</td><td class="r">1.4%</td></tr>
+          <tr><td class="name">US</td><td class="r">12</td><td class="r">0.95s</td><td class="r">3.8s</td><td class="r">1.6%</td></tr>
+          <tr><td class="name">APAC</td><td class="r">8</td><td class="r">1.71s</td><td class="r">3.9s</td><td class="r">2.1%</td></tr>
+          <tr><td class="name">All</td><td class="r"><b>40</b></td><td class="r"><b>1.28s</b></td><td class="r"><b>3.9s</b></td><td class="r"><b>1.8%</b></td></tr>
+        </tbody>
+      </table></div>
+      <p class="small mt">APAC is slower at the origin, not the edge — the availability API is the common failure across all regions.</p>
+      <div class="bar-row"><span class="bar-label">Desktop LCP p75</span><span class="bar-track"><span class="bar-fill" style="width:38%;background:#34b37f"></span></span><span class="bar-val">1.9s</span></div>
+      <div class="bar-row"><span class="bar-label">Mobile LCP p75</span><span class="bar-track"><span class="bar-fill" style="width:78%;background:#e3a122"></span></span><span class="bar-val">3.9s</span></div>
+      <div class="bar-row"><span class="bar-label">Desktop TBT</span><span class="bar-track"><span class="bar-fill" style="width:17%;background:#34b37f"></span></span><span class="bar-val">120ms</span></div>
+      <div class="bar-row"><span class="bar-label">Mobile TBT</span><span class="bar-track"><span class="bar-fill" style="width:62%;background:#e3a122"></span></span><span class="bar-val">420ms</span></div>
+      <div class="legend"><span><i style="background:#34b37f"></i>Good</span><span><i style="background:#e3a122"></i>Needs work</span><span class="small">Bars show % of 5s / 700ms reference.</span></div>
+    </section>
+  </div>
+
+  <!-- FINDINGS -->
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <p class="section-kicker">What to fix first</p>
+        <h2>Four fixes, in order</h2>
+        <p class="card-sub">Ranked by launch impact × effort. Each is tied to evidence in this run.</p>
+      </div>
+    </div>
+
+    <div class="finding high">
+      <div class="f-top"><span class="sev high">High · fix before launch</span><span class="f-title">Stop <code>/api/availability</code> from failing under load</span></div>
+      <div class="f-body">
+        <p>Every session calls this endpoint on load. Once ~28 visitors were active, it returned <b>429s</b>, then <b>500s</b>: 117 of 168 calls failed. The page still rendered, but the availability widget was broken for most visitors — and it will look like your product is down on launch day.</p>
+        <div class="f-evidence">117 / 168 calls failed · 71 × 429, 46 × 500 · first 429 at 00:21 (≈28 active visitors) · all regions affected</div>
+        <div class="f-fix"><b>Fix:</b> add a 30–60s edge cache or short-TTL Redis key for availability, add jittered retry + graceful fallback UI, and raise or bypass the rate limit that starts at ~28 concurrent visitors. If it hits a third-party API (rate limit / DB pool), move the call off the critical path or queue it.</div>
+        <div class="f-prompt"><b>Paste into Cursor / Claude Code</b>Add a 30–60s cache and a jittered retry + fallback UI to GET /api/availability. It returns 429/500 when ~28 visitors load the page concurrently. Move the slow third-party call off the critical path and add a test that simulates 40 concurrent requests.</div>
+        <div class="f-meta"><span>Expected: 1.8% → &lt;0.3% failed requests</span><span>Effort: 1–2 hours</span><span>Owner: API</span></div>
+      </div>
+    </div>
+
+    <div class="finding high">
+      <div class="f-top"><span class="sev high">High · mobile</span><span class="f-title">Replace the 1.8 MB hero PNG with responsive AVIF/WebP</span></div>
+      <div class="f-body">
+        <p>The mobile LCP element is the hero image <code>/images/hero-workspace.png</code> (1,842 KB, 2400×1600). On Slow 4G it lands at <b>3.9s</b>; desktop is 1.9s. CLS is fine (0.06), so this is purely image weight.</p>
+        <div class="f-evidence">Mobile LCP p75 3.9s (target &lt;2.5s) · element: img.hero (1.8 MB PNG) · desktop LCP 1.9s · mobile page weight 2.6 MB</div>
+        <div class="f-fix"><b>Fix:</b> export AVIF/WebP at 960/1440/1920w with <code>srcset</code> + <code>sizes</code>, add <code>fetchpriority="high"</code> and preload the hero, keep width/height set. Target &lt;200 KB mobile. Do not lazy-load the LCP image.</div>
+        <div class="f-prompt"><b>Paste into Cursor / Claude Code</b>Optimize /images/hero-workspace.png for mobile: export AVIF/WebP at 960/1440/1920w, use srcset + sizes, add fetchpriority="high" and a preload hint, keep width/height set. Target &lt;200 KB on mobile; do not lazy-load the LCP image.</div>
+        <div class="f-meta"><span>Expected: mobile LCP 3.9s → ~1.8–2.2s</span><span>Effort: 30–60 min</span><span>Owner: frontend</span></div>
+      </div>
+    </div>
+
+    <div class="finding medium">
+      <div class="f-top"><span class="sev medium">Medium</span><span class="f-title">Warm the first wave / cache HTML at the edge</span></div>
+      <div class="f-body">
+        <p>The first five sessions (cold cohort) saw p95 TTFB <b>2.1s</b>; warm sessions saw <b>1.2s</b>. That is consistent with a function cold start or cache miss on the first wave — exactly when your launch-day visitors arrive.</p>
+        <div class="f-evidence">Cold cohort p95 TTFB 2.1s vs warm 1.2s · HTML cache MISS for first 5 sessions · function cold start timing in <code>server-timing</code></div>
+        <div class="f-fix"><b>Fix:</b> cache the rendered HTML at the edge (short TTL + stale-while-revalidate), or keep the serverless function warm during launch. Add a warm-up request in your launch checklist, then run a second test.</div>
+        <div class="f-meta"><span>Expected: cold p95 2.1s → &lt;1.3s</span><span>Effort: 1 hour</span><span>Owner: platform</span></div>
+      </div>
+    </div>
+
+    <div class="finding low">
+      <div class="f-top"><span class="sev low">Low</span><span class="f-title">Defer the chat widget and trim third-party JS</span></div>
+      <div class="f-body">
+        <p>The chat widget is the largest third party (310 KB, 60 network timeouts) and contributes to a 420 ms mobile TBT. It is not needed before first interaction.</p>
+        <div class="f-evidence">Chat widget 310 KB / 60 failed requests · mobile TBT 420ms · third parties ≈ 22% of page weight</div>
+        <div class="f-fix"><b>Fix:</b> load the chat widget on click/idle, after LCP; self-host fonts; review the remaining tags. Keep analytics lightweight.</div>
+        <div class="f-meta"><span>Expected: mobile TBT −150–300ms</span><span>Effort: 30 min</span><span>Owner: frontend</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SCREENSHOT + WEIGHT -->
+  <div class="grid-2">
+    <section class="card">
+      <div class="card-head"><div><p class="section-kicker">What visitors saw</p><h2>Mobile viewport</h2><p class="card-sub">Captured at the end of a mobile session, EU probe.</p></div></div>
+      <div class="preview">
+        <div class="preview-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="url">northstar.studio</span></div>
+        <div class="mock">
+          <div class="mock-nav"><span class="mock-logo"></span><span style="width:44px"></span><span style="width:28px"></span><span style="width:34px"></span></div>
+          <h4>Your workspace, finally in one calm place.</h4>
+          <p>Plan, write and ship without the tab chaos. Built for small teams.</p>
+          <span class="mock-btn">Join the waitlist</span>
+          <div class="mock-card"><div class="img"></div><div class="l1"></div><div class="l2"></div></div>
+        </div>
+      </div>
+      <p class="small mt">Illustrative mock only. Real reports capture a viewport screenshot of the page (not its private data) and the LCP element bounding box.</p>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><div><p class="section-kicker">Where the bytes went</p><h2>Page weight &amp; LCP</h2><p class="card-sub">Median desktop session: 2.6 MB, 58 requests.</p></div></div>
+      <div class="bar-row"><span class="bar-label">Images</span><span class="bar-track"><span class="bar-fill" style="width:70%;background:#6254f5"></span></span><span class="bar-val">1.82 MB</span></div>
+      <div class="bar-row"><span class="bar-label">JavaScript</span><span class="bar-track"><span class="bar-fill" style="width:20%;background:#8f83ff"></span></span><span class="bar-val">520 KB</span></div>
+      <div class="bar-row"><span class="bar-label">Fonts</span><span class="bar-track"><span class="bar-fill" style="width:7%;background:#b9b2ff"></span></span><span class="bar-val">180 KB</span></div>
+      <div class="bar-row"><span class="bar-label">CSS</span><span class="bar-track"><span class="bar-fill" style="width:3%;background:#d9d4ff"></span></span><span class="bar-val">64 KB</span></div>
+      <div class="bar-row"><span class="bar-label">HTML</span><span class="bar-track"><span class="bar-fill" style="width:2%;background:#e9e6ff"></span></span><span class="bar-val">38 KB</span></div>
+      <div class="f-evidence" style="margin-top:10px">LCP element: img.hero-workspace.png (1.8 MB) · render start 0.62s · image loaded 3.24s (mobile)<br>Third parties: chat widget 310 KB · analytics 34 KB · fonts 180 KB (2 domains)</div>
+      <p class="small mt">Biggest lever: the hero image is 70% of page weight and the LCP element.</p>
+    </section>
+  </div>
+
+  <!-- PROVENANCE -->
+  <section class="card">
+    <div class="card-head">
+      <div><p class="section-kicker">Method &amp; honesty</p><h2>What this test did — and didn't — prove</h2><p class="card-sub">Read this before quoting the numbers in public.</p></div>
+    </div>
+    <div class="prov">
+      <div class="prov-box good">
+        <h3>What we tested</h3>
+        <ul>
+          <li><b>40 real Chromium visitors</b> (one browser context per session) from <b>40 unique IPv4 addresses</b> across 3 regions: 20 EU, 12 US, 8 APAC.</li>
+          <li><b>168 sessions</b> over 2m30s: 0→40 ramp in 30s, 2m hold, 15s ramp-down. Each session visited the page, scrolled once and stayed ~8s.</li>
+          <li><b>Devices:</b> 70% desktop (1366×768, unthrottled) / 30% mobile-emulated (390×844, Slow 4G 150ms/1.6Mbps, 4× CPU slowdown).</li>
+          <li><b>Cold vs warm:</b> first 5 sessions fresh; remaining 163 warm. HTML cache MISS for first wave.</li>
+          <li><b>IPs:</b> 40 ephemeral VMs (Vultr 2 GB + Hetzner 4 GB), one visitor each, spread across regions; 40/40 verified via IP echo. 2 ASNs, datacenter IPv4.</li>
+          <li><b>Interaction:</b> page load + scroll only (no forms submitted, no logins, no destructive actions).</li>
+        </ul>
+      </div>
+      <div class="prov-box bad">
+        <h3>What this does not prove</h3>
+        <ul>
+          <li><b>Not residential visitors.</b> Datacenter IPv4s are not a real-audience sample; analytics may filter them and some WAFs may challenge them. They are honest for performance and per-IP logic, not for "40 real users" claims.</li>
+          <li><b>Not field Core Web Vitals.</b> Mobile is emulated (throttled CPU/network), not a real phone; lab INP/TBT is a proxy, not field INP.</li>
+          <li><b>One run.</b> Treat as indicative; a repeat run or 3-run median is needed for confident p95/p99 and before/after claims.</li>
+          <li><b>Cache state wasn't purged.</b> CDN was not cold globally; "cold" here means first sessions of this run + cache MISS headers.</li>
+          <li><b>Only the tested URL and its subresources.</b> No authenticated flows, checkout, or other routes; no DNS/edge failures outside these 3 regions.</li>
+          <li><b>Traffic was not hidden.</b> Requests used an identifiable Crowdload User-Agent; no WAF evasion was attempted.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- CTA -->
+  <section class="cta">
+    <div>
+      <h2>Find your own breaking point before launch day.</h2>
+      <p>40 real visitors · different IPs · 3 regions · a report you can actually read. Free CLI and self-host; hosted Launch test takes ~3 minutes.</p>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn primary" type="button">Run this on my site →</button>
+      <button class="btn ghost" type="button">View on GitHub</button>
+    </div>
+  </section>
+
+  <p class="foot">Sample report generated by <b>Crowdload</b> for illustration. Site <code>northstar.studio</code> and all metrics are fictional; no real site was load-tested to produce this page. Typical report includes a signed share link, JSON export, and optional before/after comparison. <a href="README.md">Design overview</a> · <a href="docs/ARCHITECTURE.md">Methodology</a> · <a href="docs/COST-MODEL.md">Cost model</a>.</p>
+</div>
+
+<script>
+(function(){
+  const svg = document.getElementById('curve');
+  const W=880, H=280, L=44, R=46, T=18, B=34;
+  const iw=W-L-R, ih=H-T-B;
+  const times=[0,10,20,30,40,50,60,70,80,90,100,110,120,130,140,150];
+  const active=[0,13,27,40,40,40,40,40,40,40,40,40,40,40,28,8];
+  const p95=[0.32,0.37,0.55,0.86,1.02,1.12,1.20,1.26,1.28,1.30,1.29,1.28,1.27,1.26,1.18,0.90];
+  const x=t=>L+(t/150)*iw;
+  const yV=v=>T+ih-(v/45)*ih;
+  const yT=v=>T+ih-(v/2.6)*ih;
+  const yE=v=>T+ih-(v/2.5)*ih;
+  let s='';
+  // defs
+  s+=`<defs>
+    <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#8f83ff" stop-opacity=".35"/><stop offset="100%" stop-color="#8f83ff" stop-opacity=".04"/></linearGradient>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="5" stdDeviation="8" flood-color="#34426b" flood-opacity=".14"/></filter>
+  </defs>`;
+  // grid lines horizontal
+  for(let k=0;k<=4;k++){
+    const v=k*10, y=yV(v);
+    s+=`<line x1="${L}" x2="${W-R}" y1="${y}" y2="${y}" stroke="#eef0f5" stroke-width="1"/>`;
+    s+=`<text x="${L-8}" y="${y+3.5}" text-anchor="end" font-size="10.5" fill="#8b95a6" font-family="ui-monospace,Menlo,monospace">${v}</text>`;
+  }
+  // left axis label
+  s+=`<text x="${L-8}" y="${T-6}" text-anchor="end" font-size="10" fill="#8b95a6" font-weight="600">visitors</text>`;
+  // right axis labels (p95 TTFB)
+  for(let k=0;k<=4;k++){
+    const v=(k*0.65).toFixed(2).replace(/0$/,'').replace(/\.$/,'');
+    const y=yT(k*0.65);
+    s+=`<text x="${W-R+8}" y="${y+3.5}" text-anchor="start" font-size="10.5" fill="#6254f5" font-family="ui-monospace,Menlo,monospace">${v ? v+'s' : '0'}</text>`;
+  }
+  s+=`<text x="${W-R+8}" y="${T-6}" text-anchor="start" font-size="10" fill="#6254f5" font-weight="600">p95 TTFB</text>`;
+  // x labels
+  [0,30,60,90,120,150].forEach(t=>{
+    s+=`<text x="${x(t)}" y="${H-12}" text-anchor="middle" font-size="10.5" fill="#8b95a6" font-family="ui-monospace,Menlo,monospace">${t}s</text>`;
+  });
+  // error window shading (from ~28 visitors ~ t=20 to end hold)
+  const x0=x(20), x1=x(135);
+  s+=`<rect x="${x0}" y="${T}" width="${x1-x0}" height="${ih}" fill="#fff8e8" opacity=".7"/>`;
+  s+=`<line x1="${x0}" y1="${T}" x2="${x0}" y2="${H-B}" stroke="#e5b04a" stroke-dasharray="4 4" stroke-width="1.2"/>`;
+  // active area
+  let area=`M ${x(times[0])} ${yV(0)} `;
+  times.forEach((t,i)=>{ area+=`L ${x(t)} ${yV(active[i])} `; });
+  area+=`L ${x(times.at(-1))} ${yV(0)} Z`;
+  s+=`<path d="${area}" fill="url(#areaGrad)"/>`;
+  // active line
+  let ap=times.map((t,i)=>`${i?'L':'M'} ${x(t)} ${yV(active[i])}`).join(' ');
+  s+=`<path d="${ap}" fill="none" stroke="#a79dff" stroke-width="2"/>`;
+  // p95 line
+  let pp=times.map((t,i)=>`${i?'L':'M'} ${x(t)} ${yT(p95[i])}`).join(' ');
+  s+=`<path d="${pp}" fill="none" stroke="#6254f5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" filter="url(#soft)"/>`;
+  // points on p95
+  times.forEach((t,i)=>{
+    if(i>0) s+=`<circle cx="${x(t)}" cy="${yT(p95[i])}" r="3.4" fill="#fff" stroke="#6254f5" stroke-width="2.2"/>`;
+  });
+  // annotation near 28 visitors / 429 onset
+  const ax=x(20), ay=yT(0.55);
+  s+=`<line x1="${ax}" y1="${ay+4}" x2="${x(36)}" y2="${T+18}" stroke="#b07a12" stroke-width="1.2" stroke-dasharray="3 3"/>`;
+  s+=`<circle cx="${ax}" cy="${ay}" r="5" fill="#e5a01c" stroke="#fff" stroke-width="1.5"/>`;
+  s+=`<g transform="translate(${x(38)},${T+8})"><rect x="0" y="0" width="208" height="44" rx="8" fill="#fff" stroke="#f0dcae"/><text x="10" y="16" font-size="10.5" font-weight="750" fill="#6b4900">429s begin ≈ 28 visitors</text><text x="10" y="31" font-size="10" fill="#7c6a44">/api/availability · all regions</text></g>`;
+  // knee annotation on left
+  const kx=x(30), ky=yT(0.58);
+  s+=`<circle cx="${kx}" cy="${ky}" r="3" fill="#fff" stroke="#6254f5" stroke-width="2"/>`;
+  svg.innerHTML=s;
+})();
+</script>
+</body>
+</html>

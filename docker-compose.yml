@@ -1,0 +1,50 @@
+services:
+  app:
+    build: .
+    image: loadparty/loadparty:local
+    ports:
+      - "4310:4310"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: 4310
+      HOST: "::"
+      DATA_DIR: /data
+      # Inside compose the app is reached at PUBLIC_URL from the browser and from probes.
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:4310}
+      PROBE_LOCAL: "true"
+      PROBE_REGION: ${PROBE_REGION:-eu}
+      PROBE_JOIN_TOKEN: ${PROBE_JOIN_TOKEN:-change-me-probe-token-min-16c}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+    volumes:
+      - loadparty-data:/data
+    init: true
+    shm_size: "1gb"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4310/api/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # Optional second region. Start with: docker compose --profile multi-region up
+  probe-us:
+    profiles: ["multi-region"]
+    build: .
+    image: loadparty/loadparty:local
+    command: ["node", "dist/probe.js", "--server", "http://app:4310", "--token", "${PROBE_JOIN_TOKEN:-change-me-probe-token-min-16c}", "--region", "us", "--name", "docker-probe-us", "--max-browsers", "40"]
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+    init: true
+    shm_size: "1gb"
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+
+volumes:
+  loadparty-data:

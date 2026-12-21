@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# Idempotent Ubuntu 24.04 LTS bootstrap for LoadParty on Google Compute Engine.
+#
+# Can be run in two ways:
+#   1. Automatically on first boot via `--metadata-from-file=startup-script=deploy/gcp/startup.sh`
+#   2. Manually over SSH/IAP: `sudo bash /opt/loadparty/deploy/gcp/startup.sh`
+#
+# Note on GCE connectivity: this script NEVER enables UFW rules that block tcp:22 or
+# Google Cloud Identity-Aware Proxy (`35.235.240.0/20`). Network perimeter access is
+# enforced by GCP VPC firewall rules (`allow-iap-loadparty`) and loopback binding.
+set -euo pipefail
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "Run as root: sudo bash $0" >&2
+  exit 1
+fi
+
+LOG_FILE="/var/log/loadparty-startup.log"
+exec > >(tee -a "${LOG_FILE}") 2>&1
+echo "==> [$(date -u +%FT%TZ)] LoadParty GCE bootstrap starting"
+
+META_BASE="http://metadata.google.internal/computeMetadata/v1/instance/attributes"
+meta_get() {
+  local key="$1"
+  curl -fsSL -m 3 -H "Metadata-Flavor: Google" "${META_BASE}/${key}" 2>/dev/null || true
+}
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq ca-certificates curl git gnupg jq openssl python3 unattended-upgrades >/dev/null
+
+echo "==> Installing Docker Engine + Compose plugin"
+if ! command -v docker >/dev/null 2>&1; then
+  install -m 0755 -d /etc/apt/keyrings
+  if [[ ! -f /etc/apt/keyrings/docker.asc ]]; then
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+    chmod a+r /etc/apt/keyrings/docker.asc
+  fi
+  . /etc/os-release
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" \
+    > /etc/apt/sources.list.d/docker.list
+  apt-get update -qq
+  apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null
+fi
+systemctl enable --now docker
+docker --version
+
+echo "==> Configuring 4 GB swapfile (headroom for 40 Chromium contexts)"
+if ! swapon --show | grep -q .; then
+  if [[ ! -f /swapfile ]]; then
+    fallocate -l 4G /swapfile
+    chmod 600 /swapfile
+    mkswap /swapfile >/dev/null
+  fi
+  swapon /swapfile
+  grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
+echo "==> Applying kernel / sysctl tuning"
+cat >/etc/sysctl.d/99-loadparty.conf <<'SYSCTL'
+vm.swappiness=10
+fs.file-max=2097152
+net.core.somaxconn=4096
+SYSCTL
+sysctl --system >/dev/null
+
+echo "==> Enabling unattended security updates (without automatic reboot)"
+cat >/etc/apt/apt.conf.d/20auto-upgrades <<'APT'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT
+systemctl enable --now unattended-upgrades >/dev/null 2>&1 || true
+
+REPO_URL="$(meta_get lp-repo-url)"
+REPO_REF="$(meta_get lp-repo-ref)"
+REPO_URL="${REPO_URL:-https://github.com/muhamed-cmd/loadparty.git}"
+REPO_REF="${REPO_REF:-main}"
+
+mkdir -p /opt/loadparty
+if [[ ! -f /opt/loadparty/package.json ]]; then
+  echo "==> Cloning ${REPO_URL} (${REPO_REF}) into /opt/loadparty"
+  rm -rf /opt/loadparty/* /opt/loadparty/.[!.]* 2>/dev/null || true
+  git clone --depth 1 --branch "${REPO_REF}" "${REPO_URL}" /opt/loadparty
+fi
+
+mkdir -p /opt/loadparty/deploy/gcp/soak-data /opt/loadparty/deploy/gcp/backups
+# Container runs as non-root `USER node` (UID/GID 1000); keep 0755 so OS Login users can read summaries.
+chown -R 1000:1000 /opt/loadparty/deploy/gcp/soak-data /opt/loadparty/deploy/gcp/backups
+chmod 755 /opt/loadparty/deploy/gcp/soak-data /opt/loadparty/deploy/gcp/backups
+
+ENV_PATH="/opt/loadparty/deploy/gcp/.env"
+if [[ ! -f "${ENV_PATH}" ]]; then
+  OWNER_EMAIL="$(meta_get lp-owner-email)"
+  DEV_AUTH_CODE="$(meta_get lp-dev-auth-code)"
+  PROBE_JOIN_TOKEN="$(meta_get lp-probe-join-token)"
+  SESSION_SECRET="$(meta_get lp-session-secret)"
+  PUBLIC_URL="$(meta_get lp-public-url)"
+  LOADPARTY_DOMAIN="$(meta_get lp-domain)"
+  PROBE_REGION="$(meta_get lp-probe-region)"
+  BIND_HOST="$(meta_get lp-bind-host)"
+  SOAK_DAYS="$(meta_get lp-soak-days)"
+
+  OWNER_EMAIL="${OWNER_EMAIL:-owner@loadparty.local}"
+  DEV_AUTH_CODE="${DEV_AUTH_CODE:-$(openssl rand -hex 24)}"
+  PROBE_JOIN_TOKEN="${PROBE_JOIN_TOKEN:-$(openssl rand -hex 24)}"
+  SESSION_SECRET="${SESSION_SECRET:-$(openssl rand -hex 32)}"
+  PROBE_REGION="${PROBE_REGION:-us}"
+  SOAK_DAYS="${SOAK_DAYS:-7}"
+
+  if [[ -n "${LOADPARTY_DOMAIN}" ]]; then
+    PUBLIC_URL="${PUBLIC_URL:-https://${LOADPARTY_DOMAIN}}"
+    BIND_HOST="${BIND_HOST:-127.0.0.1}"
+    TRUST_PROXY="caddy"
+  else
+    PUBLIC_URL="${PUBLIC_URL:-http://localhost:4310}"
+    BIND_HOST="${BIND_HOST:-0.0.0.0}"
+    TRUST_PROXY="false"
+  fi
+
+  echo "==> Generating initial ${ENV_PATH}"
+  cat >"${ENV_PATH}" <<EOF
+NODE_ENV=production
+PORT=4310
+HOST=::
+DATA_DIR=/data
+BIND_HOST=${BIND_HOST}
+PUBLIC_URL=${PUBLIC_URL}
+LOADPARTY_DOMAIN=${LOADPARTY_DOMAIN}
+PRIVATE_MODE=true
+OWNER_EMAIL=${OWNER_EMAIL}
+OWNER_PLAN=agency
+DEV_AUTH=true
+DEV_AUTH_CODE=${DEV_AUTH_CODE}
+SESSION_SECRET=${SESSION_SECRET}
+PROBE_JOIN_TOKEN=${PROBE_JOIN_TOKEN}
+ALLOW_PRIVATE_TARGETS=false
+TRUST_PROXY=${TRUST_PROXY}
+PROBE_LOCAL=true
+PROBE_REGION=${PROBE_REGION}
+PROBE_NAME=gce-soak-primary
+PROBE_MAX_BROWSERS=40
+CROWD_PROVIDER=gcp
+DEMO_ENABLED=true
+DEMO_TARGET_URL=http://localhost:4310/demo-site/
+DEMO_EGRESS_SOURCES=127.0.0.1,::1
+DEMO_VISITORS=24
+DEMO_HOLD_SECONDS=20
+DEMO_RATE_LIMIT_SECONDS=15
+DEMO_MAX_CONCURRENT=1
+SOAK_MODE=demo
+SOAK_DAYS=${SOAK_DAYS}
+BACKUP_KEEP_DAYS=14
+EOF
+  chmod 600 "${ENV_PATH}"
+fi
+
+echo "==> Installing daily 04:15 UTC SQLite online backup cron job"
+cat >/etc/cron.d/loadparty-backup <<'CRON'
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+15 4 * * * root cd /opt/loadparty && docker compose -f deploy/gcp/docker-compose.gcp.yml run --rm backup >> /var/log/loadparty-backup.log 2>&1
+CRON
+chmod 644 /etc/cron.d/loadparty-backup
+
+echo "==> Building and starting LoadParty GCE 24/7 soak stack"
+cd /opt/loadparty
+COMPOSE_ARGS=(-f deploy/gcp/docker-compose.gcp.yml)
+if grep -qE '^LOADPARTY_DOMAIN=.+$' "${ENV_PATH}"; then
+  COMPOSE_ARGS+=(--profile https)
+fi
+docker compose "${COMPOSE_ARGS[@]}" up -d --build
+
+echo "==> [$(date -u +%FT%TZ)] LoadParty GCE bootstrap complete"
+docker compose -f deploy/gcp/docker-compose.gcp.yml ps

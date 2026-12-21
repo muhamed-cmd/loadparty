@@ -1,0 +1,90 @@
+# LoadParty — private single-owner stack for 24/7 testing.
+#   cd /opt/loadparty
+#   docker compose -f deploy/private/docker-compose.private.yml up -d --build
+# Only 127.0.0.1:4310 is published on the host; Tailscale Serve publishes it to
+# your tailnet over HTTPS. Nothing listens on a public interface.
+name: loadparty-private
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "4"
+
+x-image: &image
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+  image: loadparty/loadparty:local
+
+services:
+  app:
+    <<: *image
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      PORT: "4310"
+      HOST: "::"
+      DATA_DIR: /data
+    ports:
+      - "127.0.0.1:4310:4310"
+    volumes:
+      - loadparty-data:/data
+    restart: unless-stopped
+    init: true
+    shm_size: "1gb"
+    pids_limit: 4096
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    stop_grace_period: 30s
+    logging: *logging
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4310/api/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+
+  # 24/7 soak harness: health checks every minute + small/medium/heavy runs for 7 days.
+  # Exits 0 after SOAK_DAYS; restart:on-failure restarts it only on crashes.
+  soak:
+    <<: *image
+    command: ["node", "/opt/loadparty/private/soak.mjs"]
+    env_file: .env
+    environment:
+      SOAK_API_URL: http://app:4310
+      SOAK_STATE_DIR: /var/lib/loadparty-soak
+    volumes:
+      - loadparty-data:/data:ro
+      - ./soak-data:/var/lib/loadparty-soak
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: on-failure
+    # The image healthcheck probes the app on :4310; this container is not the app.
+    healthcheck:
+      disable: true
+    init: true
+    logging: *logging
+
+  # One-shot SQLite backup: `docker compose ... run --rm backup` (cron-friendly).
+  backup:
+    <<: *image
+    profiles: ["tools"]
+    command: ["node", "/opt/loadparty/private/backup.mjs"]
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+      BACKUP_DIR: /backups
+    volumes:
+      - loadparty-data:/data
+      - ./backups:/backups
+    restart: "no"
+    healthcheck:
+      disable: true
+    logging: *logging
+
+volumes:
+  loadparty-data:

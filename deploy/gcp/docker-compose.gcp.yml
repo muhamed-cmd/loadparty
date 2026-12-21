@@ -1,0 +1,119 @@
+# LoadParty — Google Cloud Compute Engine 24/7 1-week soak stack.
+#
+# Default private IAP tunnel mode (zero public web ports, loopback-only :4310):
+#   cd /opt/loadparty
+#   cp deploy/gcp/.env.gcp.example deploy/gcp/.env && chmod 600 deploy/gcp/.env
+#   docker compose -f deploy/gcp/docker-compose.gcp.yml up -d --build
+#
+# Optional automatic Let's Encrypt HTTPS domain mode (requires LOADPARTY_DOMAIN in .env):
+#   docker compose -f deploy/gcp/docker-compose.gcp.yml --profile https up -d --build
+name: loadparty-gcp
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "4"
+
+x-image: &image
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+  image: loadparty/loadparty:local
+
+services:
+  app:
+    <<: *image
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      NODE_ENV: production
+      PORT: "4310"
+      HOST: "::"
+      DATA_DIR: /data
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:4310:4310"
+    volumes:
+      - loadparty-data:/data
+    restart: unless-stopped
+    init: true
+    shm_size: "1gb"
+    pids_limit: 4096
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    stop_grace_period: 30s
+    logging: *logging
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4310/api/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+
+  # 24/7 soak harness: health checks every minute + small/medium/heavy runs for 7 days.
+  # Exits 0 after SOAK_DAYS; restart:on-failure restarts it only on unexpected crashes.
+  soak:
+    <<: *image
+    command: ["node", "/opt/loadparty/private/soak.mjs"]
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      SOAK_API_URL: http://app:4310
+      SOAK_STATE_DIR: /var/lib/loadparty-soak
+    volumes:
+      - loadparty-data:/data:ro
+      - ./soak-data:/var/lib/loadparty-soak
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: on-failure
+    healthcheck:
+      disable: true
+    init: true
+    logging: *logging
+
+  # One-shot consistent SQLite backup (`docker compose -f deploy/gcp/docker-compose.gcp.yml run --rm backup`).
+  backup:
+    <<: *image
+    profiles: ["tools"]
+    command: ["node", "/opt/loadparty/private/backup.mjs"]
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      DATA_DIR: /data
+      BACKUP_DIR: /backups
+    volumes:
+      - loadparty-data:/data
+      - ./backups:/backups
+    restart: "no"
+    healthcheck:
+      disable: true
+    logging: *logging
+
+  # Optional automatic HTTPS reverse proxy when LOADPARTY_DOMAIN points to this GCE VM's external IP.
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["https"]
+    command: ["caddy", "reverse-proxy", "--from", "${LOADPARTY_DOMAIN:-localhost}", "--to", "app:4310"]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *logging
+
+volumes:
+  loadparty-data:
+  caddy-data:
+  caddy-config:

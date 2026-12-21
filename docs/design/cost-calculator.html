@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crowdload — Cost calculator</title>
+<style>
+  :root{
+    --ink:#0e1726; --muted:#5b667a; --line:#e3e7ef; --bg:#f5f6fa; --card:#ffffff;
+    --brand:#6d5dfc; --brand-soft:#eeecff; --green:#0f9d63; --green-soft:#e8f7ef;
+    --amber:#c77a00; --amber-soft:#fff4dd; --red:#d64545; --red-soft:#fdecec; --blue:#2563eb;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+  a{color:var(--brand);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .wrap{max-width:1120px;margin:0 auto;padding:28px 20px 64px}
+  header.top{display:flex;gap:16px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;margin-bottom:22px}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:750;font-size:17px;letter-spacing:-.01em}
+  .brand .dot{width:26px;height:26px;border-radius:9px;background:linear-gradient(135deg,var(--brand),#9a8cff);display:grid;place-items:center;color:white;font-size:13px;font-weight:800}
+  h1{font-size:30px;line-height:1.15;letter-spacing:-.025em;margin:6px 0 6px}
+  .sub{color:var(--muted);max-width:760px;margin:0}
+  .badge{display:inline-flex;align-items:center;gap:6px;background:var(--brand-soft);color:#4b3fd6;border-radius:999px;padding:4px 10px;font-size:12px;font-weight:650}
+  .presets{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0 16px}
+  .preset{border:1px solid var(--line);background:var(--card);border-radius:10px;padding:8px 12px;font-size:13px;font-weight:600;color:var(--ink);cursor:pointer}
+  .preset:hover{border-color:#c8c2ff}
+  .preset.active{background:var(--ink);color:#fff;border-color:var(--ink)}
+  .grid{display:grid;grid-template-columns:1.02fr .98fr;gap:18px;align-items:start}
+  @media(max-width:900px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 18px 16px;box-shadow:0 1px 2px rgba(14,23,38,.04)}
+  .card h2{font-size:14px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:0 0 12px;font-weight:700}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px dashed #eef0f5}
+  .row:last-child{border-bottom:0}
+  .row label{font-size:13.5px;color:#334055}
+  .row .hint{font-size:11.5px;color:var(--muted);display:block;margin-top:1px}
+  input[type=number],select{border:1px solid var(--line);border-radius:8px;padding:7px 9px;font:inherit;font-size:13.5px;background:#fff;color:var(--ink);min-width:88px}
+  input[type=number]{width:98px;text-align:right;font-variant-numeric:tabular-nums}
+  select{max-width:230px}
+  input:focus,select:focus{outline:2px solid #cfc9ff;border-color:#a59cff}
+  .region{padding:12px 0;border-bottom:1px solid #f0f2f7}
+  .region:first-of-type{padding-top:0}
+  .region:last-of-type{border-bottom:0}
+  .region-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}
+  .region-name{font-weight:700;font-size:14px}
+  .region-flag{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:6px;background:#f0f2f7;margin-right:6px;font-size:12px}
+  .region-controls{display:grid;grid-template-columns:1fr auto auto;gap:8px;align-items:center}
+  @media(max-width:520px){.region-controls{grid-template-columns:1fr 1fr;gap:8px}.region-controls select{max-width:none;width:100%}}
+  .num{font-variant-numeric:tabular-nums;font-family:var(--mono);font-size:13px}
+  .total{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin:6px 0 4px}
+  .total .big{font-size:44px;line-height:1;font-weight:780;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+  .total .label{color:var(--muted);font-size:12.5px;font-weight:600;text-transform:uppercase;letter-spacing:.06em}
+  .kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:14px 0 4px}
+  @media(max-width:520px){.kpis{grid-template-columns:1fr 1fr}}
+  .kpi{background:#f8f9fc;border:1px solid #eef0f5;border-radius:11px;padding:10px 11px}
+  .kpi .k{font-size:11px;color:var(--muted);font-weight:650;text-transform:uppercase;letter-spacing:.05em}
+  .kpi .v{font-size:19px;font-weight:750;margin-top:2px;font-variant-numeric:tabular-nums}
+  .kpi .n{font-size:11.5px;color:var(--muted);margin-top:1px}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;margin-top:8px}
+  td .hint{display:block;font-size:11px;color:var(--muted);font-weight:500;margin-top:2px;line-height:1.35}
+  th,td{text-align:left;padding:7px 6px;border-bottom:1px solid #f0f2f7}
+  th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:700}
+  td.r,th.r{text-align:right;font-variant-numeric:tabular-nums;font-family:var(--mono);font-size:12.5px}
+  tr.total td{font-weight:750;border-top:1px solid var(--line);border-bottom:0;padding-top:10px}
+  .note{font-size:12.5px;color:var(--muted);margin:10px 0 0}
+  .callout{border-radius:11px;padding:10px 12px;font-size:13px;margin-top:10px;line-height:1.45}
+  .callout.ok{background:var(--green-soft);color:#0a5c3d}
+  .callout.warn{background:var(--amber-soft);color:#6b4200}
+  .callout.bad{background:var(--red-soft);color:#8f2323}
+  .bar{height:9px;border-radius:99px;background:#eef0f5;overflow:hidden;display:flex;margin:8px 0 2px}
+  .bar span{display:block;height:100%}
+  .legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11.5px;color:var(--muted);margin-top:5px}
+  .legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px}
+  .divider{height:1px;background:var(--line);margin:14px 0}
+  .fine{font-size:11.5px;color:var(--muted);line-height:1.45}
+  .top-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .btn{border:1px solid var(--line);background:#fff;border-radius:9px;padding:8px 12px;font:inherit;font-size:13px;font-weight:650;cursor:pointer;color:var(--ink)}
+  .btn:hover{border-color:#c8c2ff}
+  .btn.primary{background:var(--ink);color:#fff;border-color:var(--ink)}
+  .pill{font-size:11.5px;padding:3px 8px;border-radius:99px;font-weight:650}
+  .pill.g{background:var(--green-soft);color:#0a5c3d}
+  .pill.a{background:var(--amber-soft);color:#6b4200}
+  .pill.r{background:var(--red-soft);color:#8f2323}
+  .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}
+  @media print{body{background:#fff}.presets,.top-actions{display:none}.card{box-shadow:none;break-inside:avoid}.wrap{padding:0}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div>
+      <div class="brand"><span class="dot">CL</span> Crowdload <span class="badge">Cost model · Dec 2026</span></div>
+      <h1>What will it actually cost?</h1>
+      <p class="sub">Model 40 real-browser visitors, multi-region probes, and guaranteed 40-IPv4 crowd runs. Prices are list prices observed 2026-12-18; edit any field to match your console. <a href="docs/COST-MODEL.md">Full assumptions &amp; sources →</a></p>
+    </div>
+    <div class="top-actions">
+      <button class="btn" id="resetBtn" type="button">Reset</button>
+      <button class="btn primary" onclick="window.print()" type="button">Print / PDF</button>
+    </div>
+  </header>
+
+  <div class="presets" role="group" aria-label="Scenario presets">
+    <button class="preset" data-preset="validate" type="button">Validate · ~$0–15</button>
+    <button class="preset" data-preset="lean" type="button">Lean 1-region · ~$32</button>
+    <button class="preset active" data-preset="recommended" type="button">Recommended 2-region · ~$52</button>
+    <button class="preset" data-preset="three" type="button">3-region · ~$94</button>
+    <button class="preset" data-preset="hybrid" type="button">Hybrid 100–500 VUs · ~$95</button>
+    <button class="preset" data-preset="crowd" type="button">Crowd-heavy · 120 runs/mo</button>
+  </div>
+
+  <div class="grid">
+    <!-- INPUTS -->
+    <div>
+      <div class="card">
+        <h2>1 · Probes &amp; regions</h2>
+        <div class="region">
+          <div class="region-head"><span class="region-name"><span class="region-flag">🇪🇺</span>EU probe</span><span class="pill" id="euPill">—</span></div>
+          <div class="region-controls">
+            <select id="euPlan" aria-label="EU plan"></select>
+            <input type="number" id="euVisitors" min="0" max="200" step="1" aria-label="EU visitors" placeholder="visitors">
+            <span class="num" id="euCap">—</span>
+          </div>
+        </div>
+        <div class="region">
+          <div class="region-head"><span class="region-name"><span class="region-flag">🇺🇸</span>US probe</span><span class="pill" id="usPill">—</span></div>
+          <div class="region-controls">
+            <select id="usPlan" aria-label="US plan"></select>
+            <input type="number" id="usVisitors" min="0" max="200" step="1" aria-label="US visitors" placeholder="visitors">
+            <span class="num" id="usCap">—</span>
+          </div>
+        </div>
+        <div class="region">
+          <div class="region-head"><span class="region-name"><span class="region-flag">🇸🇬</span>APAC probe</span><span class="pill" id="apacPill">—</span></div>
+          <div class="region-controls">
+            <select id="apacPlan" aria-label="APAC plan"></select>
+            <input type="number" id="apacVisitors" min="0" max="200" step="1" aria-label="APAC visitors" placeholder="visitors">
+            <span class="num" id="apacCap">—</span>
+          </div>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <label for="visitors">Visitors requested <span class="hint">Concurrent real-browser visitors; 40 = Launch default</span></label>
+          <input type="number" id="visitors" min="1" max="500" step="1" value="40">
+        </div>
+        <div id="capacityCallout"></div>
+        <p class="fine" style="margin-top:10px">Capacity rules of thumb: <b>16 GB / 8 vCPU → 30–40 contexts</b>; 8 GB → 15–20; 4 GB → 6–10; Oracle 12 GB / 2 OCPU → ~20–30 (CPU-tight, validate). Do not cram 40 browsers into 8 GB — you will measure your probe, not the site.</p>
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <h2>2 · Control plane, storage &amp; runs</h2>
+        <div class="row">
+          <label for="control">Control plane <span class="hint">API + web + SQLite/queue + report builder</span></label>
+          <select id="control"></select>
+        </div>
+        <div class="row">
+          <label for="storage">Storage &amp; egress <span class="hint">R2: free ≤10 GB; free egress. Reports + screenshots</span></label>
+          <input type="number" id="storage" min="0" step="0.1" value="0.3">
+        </div>
+        <div class="row">
+          <label for="tests">Normal tests / month <span class="hint">Launch / Scale runs on owned probes</span></label>
+          <input type="number" id="tests" min="0" step="1" value="60">
+        </div>
+        <div class="row">
+          <label for="crowdRuns">Crowd runs / month <span class="hint">40 VMs = 40 unique IPv4s</span></label>
+          <input type="number" id="crowdRuns" min="0" step="1" value="3">
+        </div>
+        <div class="row">
+          <label for="crowdCost">Cost per Crowd run <span class="hint">Vultr 2 GB × 40 × 1 hr = $0.56; range $0.30–$1.10</span></label>
+          <input type="number" id="crowdCost" min="0" step="0.01" value="0.56">
+        </div>
+        <div class="row">
+          <label for="fx">EUR → USD rate <span class="hint">Hetzner prices are EUR; edit to your FX</span></label>
+          <input type="number" id="fx" min="0.5" step="0.01" value="1.16">
+        </div>
+        <div class="row">
+          <label for="buffer">Buffer / VAT <span class="hint">% on top of compute (VAT, price changes, waste)</span></label>
+          <input type="number" id="buffer" min="0" max="50" step="1" value="0">
+        </div>
+        <p class="note" id="fxNote"></p>
+      </div>
+    </div>
+
+    <!-- OUTPUTS -->
+    <div>
+      <div class="card">
+        <h2>Estimated monthly cost</h2>
+        <div class="total">
+          <div>
+            <div class="label">All-in / month</div>
+            <div class="big" id="total">$0</div>
+            <div class="fine" id="totalSub"></div>
+          </div>
+          <div style="text-align:right">
+            <div class="label">Fixed</div>
+            <div class="num" style="font-size:17px;font-weight:700" id="fixedSmall">$0</div>
+            <div class="label" style="margin-top:8px">Crowd usage</div>
+            <div class="num" style="font-size:17px;font-weight:700" id="crowdSmall">$0</div>
+          </div>
+        </div>
+        <div class="bar" aria-hidden="true" id="costBar"><span style="background:var(--brand);width:100%"></span></div>
+        <div class="legend" id="legend"></div>
+        <div class="kpis">
+          <div class="kpi"><div class="k">Cost / normal test</div><div class="v" id="costPerTest">$0</div><div class="n">fully loaded at your volume</div></div>
+          <div class="kpi"><div class="k">Cost / Crowd run</div><div class="v" id="costPerCrowd">$0</div><div class="n">infra only; Launch Pack $9–19</div></div>
+          <div class="kpi"><div class="k">Break-even</div><div class="v" id="breakEven">—</div><div class="n">Founder @ $19 or Crowd @ $12</div></div>
+        </div>
+        <div id="warnings"></div>
+        <table aria-label="Cost breakdown">
+          <thead><tr><th>Line item</th><th>Plan</th><th class="r">Monthly</th></tr></thead>
+          <tbody id="breakdown"></tbody>
+        </table>
+        <p class="note" id="notes"></p>
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <h2>Cheapest effective choices</h2>
+        <table aria-label="Recommendations">
+          <thead><tr><th>Trade-off</th><th>Recommendation</th><th class="r">Impact</th></tr></thead>
+          <tbody>
+            <tr><td>Start with 2 regions, not 3</td><td>EU + US; add APAC when users/content justify it</td><td class="r">−$20–40/mo</td></tr>
+            <tr><td>Don't under-provision RAM</td><td>16 GB for 40 browsers; 8 GB for ~20; 4 GB for 8–10</td><td class="r">quality ↑</td></tr>
+            <tr><td>Crowd IPv4s only when needed</td><td>Ephemeral Vultr 2 GB ($0.56/run) until ~100 runs/mo, then owned /27</td><td class="r">−$30–80/mo</td></tr>
+            <tr><td>IPv6 /64 where target supports it</td><td>Free 40 unique IPs on Cloudflare/Lovable/IPv6 hosts; not Vercel</td><td class="r">−$0.56/run</td></tr>
+            <tr><td>R2 for reports</td><td>Free egress; store summaries, not raw traces</td><td class="r">$0</td></tr>
+            <tr><td>No bundled proxies</td><td>Provider AUPs ban load testing; use own VMs or BYOP with permission</td><td class="r">risk ↓</td></tr>
+            <tr><td>Self-host/CLI free tier</td><td>Heavy users bring their own cloud; hosted sells convenience</td><td class="r">cost ↓</td></tr>
+          </tbody>
+        </table>
+        <p class="fine" style="margin-top:10px">Crowd-aware: 40 VMs × 1 browser each gives 40 unique IPv4s. Packing 2 browsers/VM halves IPs (20) — keep 1:1 when the promise is 40 IPs. Owned /27 ≈ 32 IPv4s; fixed cost ~€48/mo + probe (verify OVH current price/justification). Crossover vs ephemeral ≈ 100–150 crowd runs/month.</p>
+      </div>
+    </div>
+  </div>
+
+  <p class="fine" style="margin-top:20px;max-width:900px">Model notes: prices are list prices excluding VAT, observed 2026-12-18 from Hetzner Cloud pages, Vultr public plans API, Oracle Always Free docs and Cloudflare pricing. Hetzner stock/price and Vultr region prices change; Oracle free capacity is not guaranteed. “Fully loaded” spreads fixed monthly cost over normal tests only; Crowd usage is costed per run. This is a planning tool, not a quote. See <a href="docs/COST-MODEL.md">COST-MODEL.md</a> for assumptions and sources.</p>
+</div>
+
+<script>
+(function(){
+  const EUR = 1.16; // default FX, editable
+  const PLANS = {
+    eu: {
+      none:   { name: '— none —', price: 0, cur: 'USD', cap: 0, ram: 0, note: 'no EU probe' },
+      cax31:  { name: 'Hetzner CAX31 · 16 GB / 8 vCPU', price: 21.49, cur: 'EUR', cap: 40, ram: 16, note: 'best value; stock varies' },
+      cax21:  { name: 'Hetzner CAX21 · 8 GB / 4 vCPU', price: 10.99, cur: 'EUR', cap: 20, ram: 8, note: '15–20 contexts' },
+      cax11:  { name: 'Hetzner CAX11 · 4 GB / 2 vCPU', price: 6.49, cur: 'EUR', cap: 10, ram: 4, note: '6–10 light contexts' },
+      cpx32:  { name: 'Hetzner CPX32 · 16 GB / 4 vCPU', price: 30.49, cur: 'EUR', cap: 40, ram: 16, note: 'fallback if CAX unavailable' },
+      cpx22:  { name: 'Hetzner CPX22 · 4 GB / 2 vCPU', price: 16.99, cur: 'EUR', cap: 10, ram: 4, note: 'fallback' }
+    },
+    us: {
+      none:   { name: '— none —', price: 0, cur: 'USD', cap: 0, ram: 0, note: 'no US probe' },
+      oracle: { name: 'Oracle Always Free · 12 GB / 2 OCPU', price: 0, cur: 'USD', cap: 25, ram: 12, note: 'capacity risk; CPU-tight' },
+      v4:     { name: 'Vultr 4 GB / 2 vCPU · $20', price: 20, cur: 'USD', cap: 12, ram: 4, note: 'US/APAC; ~6–10 contexts' },
+      v8:     { name: 'Vultr 8 GB / 4 vCPU · $40', price: 40, cur: 'USD', cap: 22, ram: 8, note: 'US/APAC; 15–20 contexts' },
+      v16:    { name: 'Vultr 16 GB / 6 vCPU · $80', price: 80, cur: 'USD', cap: 40, ram: 16, note: 'US/APAC; 30–40 contexts' },
+      h8:     { name: 'Hetzner US CPX31 · 8 GB / 4 vCPU · €62.99', price: 62.99, cur: 'EUR', cap: 22, ram: 8, note: 'Hetzner US; expensive' },
+      h16:    { name: 'Hetzner US CPX41 · 16 GB / 8 vCPU · €120.99', price: 120.99, cur: 'EUR', cap: 40, ram: 16, note: 'Hetzner US; expensive' }
+    },
+    apac: {
+      none:   { name: '— none —', price: 0, cur: 'USD', cap: 0, ram: 0, note: 'no APAC probe' },
+      v4:     { name: 'Vultr 4 GB / 2 vCPU · $20', price: 20, cur: 'USD', cap: 12, ram: 4, note: '6–8 light contexts' },
+      v8:     { name: 'Vultr 8 GB / 4 vCPU · $40', price: 40, cur: 'USD', cap: 22, ram: 8, note: '15–20 contexts' },
+      v16:    { name: 'Vultr 16 GB / 6 vCPU · $80', price: 80, cur: 'USD', cap: 40, ram: 16, note: '30–40 contexts' }
+    },
+    control: {
+      cf:     { name: 'Cloudflare Workers + D1 + R2 (free tier)', price: 0, cur: 'USD', note: 'vendor coupling' },
+      scaleway:{ name: 'Scaleway STARDUST + IPv4 · ~€4.15', price: 4.15, cur: 'EUR', note: 'EU; 100 Mbps' },
+      cpx02:  { name: 'Hetzner CPX02 · 1 GB · €5.49', price: 5.49, cur: 'EUR', note: 'recommended MVP' },
+      v1:     { name: 'Vultr 1 GB · $5', price: 5, cur: 'USD', note: 'simple VPS' },
+      fly:    { name: 'Fly.io 1 GB · ~$6.70', price: 6.70, cur: 'USD', note: 'global; per-second' }
+    }
+  };
+
+  const PRESETS = {
+    validate: { euPlan:'none', euVisitors:0, usPlan:'oracle', usVisitors:25, apacPlan:'none', apacVisitors:0, visitors:25, control:'cf', storage:0, tests:10, crowdRuns:2, crowdCost:0.56, buffer:0 },
+    lean:      { euPlan:'cax31', euVisitors:40, usPlan:'none', usVisitors:0, apacPlan:'none', apacVisitors:0, visitors:40, control:'cpx02', storage:0.3, tests:30, crowdRuns:2, crowdCost:0.56, buffer:0 },
+    recommended:{ euPlan:'cax31', euVisitors:28, usPlan:'v4', usVisitors:12, apacPlan:'none', apacVisitors:0, visitors:40, control:'cpx02', storage:0.3, tests:60, crowdRuns:3, crowdCost:0.56, buffer:0 },
+    three:     { euPlan:'cax31', euVisitors:20, usPlan:'v8', usVisitors:12, apacPlan:'v4', apacVisitors:8, visitors:40, control:'cpx02', storage:0.5, tests:100, crowdRuns:5, crowdCost:0.56, buffer:0 },
+    hybrid:    { euPlan:'cax31', euVisitors:20, usPlan:'v8', usVisitors:12, apacPlan:'v4', apacVisitors:8, visitors:40, control:'cpx02', storage:1, tests:100, crowdRuns:5, crowdCost:0.56, buffer:0 },
+    crowd:     { euPlan:'cax31', euVisitors:20, usPlan:'v8', usVisitors:12, apacPlan:'v4', apacVisitors:8, visitors:40, control:'cpx02', storage:0.8, tests:80, crowdRuns:120, crowdCost:0.56, buffer:0 }
+  };
+
+  const $ = id => document.getElementById(id);
+  const fmt = n => '$' + (Math.round(n*100)/100).toLocaleString('en-US', {minimumFractionDigits: n%1===0?0:2, maximumFractionDigits:2});
+
+  function fillSelect(sel, plans){
+    sel.innerHTML = Object.entries(plans).map(([k,p]) => `<option value="${k}">${p.name}</option>`).join('');
+  }
+  function priceUSD(plan, fx){ return plan.cur === 'EUR' ? plan.price * fx : plan.price; }
+  function setPreset(name){
+    const p = PRESETS[name]; if(!p) return;
+    document.querySelectorAll('.preset').forEach(b => b.classList.toggle('active', b.dataset.preset === name));
+    for(const k of ['euPlan','euVisitors','usPlan','usVisitors','apacPlan','apacVisitors','visitors','control','storage','tests','crowdRuns','crowdCost','buffer']){
+      if(p[k] !== undefined) $(k).value = p[k];
+    }
+    calc();
+  }
+  function planPrice(id, fx){ const region = id.replace('Plan',''); return priceUSD(PLANS[region][$(id).value], fx); }
+  function planCap(id){ const region = id.replace('Plan',''); return PLANS[region][$(id).value].cap; }
+
+  function calc(){
+    const fx = parseFloat($('fx').value) || EUR;
+    const buffer = Math.max(0, parseFloat($('buffer').value) || 0) / 100;
+    const visitors = Math.max(1, parseInt($('visitors').value) || 40);
+    const tests = Math.max(0, parseInt($('tests').value) || 0);
+    const crowdRuns = Math.max(0, parseInt($('crowdRuns').value) || 0);
+    const crowdCost = Math.max(0, parseFloat($('crowdCost').value) || 0);
+    const storage = Math.max(0, parseFloat($('storage').value) || 0);
+
+    const regions = [
+      { key:'eu', label:'EU probe', flag:'🇪🇺' },
+      { key:'us', label:'US probe', flag:'🇺🇸' },
+      { key:'apac', label:'APAC probe', flag:'🇸🇬' }
+    ];
+    let fixed = 0, cap = 0, alloc = 0;
+    const lines = [];
+    const warnings = [];
+
+    // region rows + capacity
+    regions.forEach(r => {
+      const plan = PLANS[r.key][$(r.key+'Plan').value];
+      const usd = priceUSD(plan, fx);
+      const c = plan.cap;
+      const v = Math.max(0, parseInt($(r.key+'Visitors').value) || 0);
+      cap += c; alloc += v;
+      $(r.key+'Cap').textContent = c ? `${v}/${c}` : 'off';
+      const pill = $(r.key+'Pill');
+      if(!c){ pill.textContent = 'off'; pill.className = 'pill a'; }
+      else if(v > c){ pill.textContent = 'over capacity'; pill.className = 'pill r'; }
+      else if(v === 0){ pill.textContent = 'idle'; pill.className = 'pill a'; }
+      else { pill.textContent = 'ok'; pill.className = 'pill g'; }
+      if(plan.price > 0) fixed += usd;
+      if(plan.price > 0 || v > 0){
+        lines.push({ label: `${r.flag} ${r.label}`, plan: plan.name, usd: usd, note: plan.note });
+      }
+      if(v > c && c > 0){
+        warnings.push(`${r.label} is allocated ${v} visitors but its plan is sized for ~${c}. Lower the count or pick a larger plan.`);
+      }
+      if(c > 0 && v === 0){
+        warnings.push(`${r.label} is paid for but has 0 visitors. Set visitors or turn it off.`);
+      }
+    });
+
+    if(alloc < visitors) warnings.push(`Allocated ${alloc} visitors across regions, but ${visitors} requested. Add visitors to a region or lower the target.`);
+    if(alloc > visitors) warnings.push(`Allocated ${alloc} visitors but ${visitors} requested; ${alloc - visitors} would be excess.`);
+    if(visitors > cap && cap > 0) warnings.push(`Total probe capacity is ~${cap} concurrent browser contexts; ${visitors} requested. Expect queueing, slowness, or OOM — add capacity.`);
+    if(visitors > 50) warnings.push(`Above ~50 real-browser visitors, switch to hybrid mode (10–12 browsers + protocol VUs). Full-browser at this size gets expensive and noisy.`);
+
+    const controlPlan = PLANS.control[$('control').value];
+    const controlUsd = priceUSD(controlPlan, fx);
+    if(controlUsd > 0) fixed += controlUsd;
+    lines.push({ label: 'Control plane', plan: controlPlan.name, usd: controlUsd, note: controlPlan.note });
+    if(storage > 0 || true){ fixed += storage; lines.push({ label: 'Storage & egress', plan: 'R2 / S3 reports + screenshots', usd: storage, note: 'R2 free egress; summaries only' }); }
+
+    // buffer
+    if(buffer > 0){
+      const add = fixed * buffer;
+      fixed += add;
+      lines.push({ label: 'Buffer / VAT', plan: `${Math.round(buffer*100)}% of compute`, usd: add, note: 'VAT, price changes, waste' });
+    }
+
+    const crowdMonthly = crowdRuns * crowdCost;
+    const total = fixed + crowdMonthly;
+
+    // bar
+    const segs = [
+      { label: 'Probes + control', val: fixed, color: '#6d5dfc' },
+      { label: 'Crowd runs', val: crowdMonthly, color: '#0f9d63' }
+    ].filter(s => s.val > 0);
+    const totalForBar = segs.reduce((a,b)=>a+b.val,0) || 1;
+    $('costBar').innerHTML = segs.map(s => `<span style="background:${s.color};width:${Math.max(2, s.val/totalForBar*100)}%"></span>`).join('');
+    $('legend').innerHTML = segs.map(s => `<span><i style="background:${s.color}"></i>${s.label} · ${fmt(s.val)}</span>`).join('') || '<span>No cost yet</span>';
+
+    // totals
+    $('total').textContent = fmt(total);
+    $('fixedSmall').textContent = fmt(fixed);
+    $('crowdSmall').textContent = fmt(crowdMonthly);
+    $('totalSub').textContent = `${fmt(fixed)} fixed + ${fmt(crowdMonthly)} Crowd (${crowdRuns} run${crowdRuns===1?'':'s'} × ${fmt(crowdCost)})`;
+
+    // per test
+    const perNormal = tests > 0 ? fixed / tests : 0;
+    $('costPerTest').textContent = fmt(perNormal);
+    $('costPerCrowd').textContent = fmt(crowdCost);
+    const proPrice = 19, crowdPrice = 12;
+    const bePro = fixed > 0 ? Math.ceil(fixed / proPrice) : 0;
+    const beCrowd = fixed > 0 ? Math.ceil(fixed / crowdPrice) : 0;
+    $('breakEven').textContent = fixed > 0 ? `${bePro} Founder${bePro===1?"":"s"}` : '—';
+    $('breakEven').nextElementSibling.textContent = fixed > 0 ? `Founder @ $${proPrice}, or ${beCrowd} Crowd/mo @ $${crowdPrice}` : 'free tier';
+
+    // breakdown
+    let html = '';
+    lines.forEach(l => {
+      const tag = l.note ? `<span class="hint">${l.note}</span>` : '';
+      html += `<tr><td>${l.label}${tag}</td><td>${l.plan}</td><td class="r">${fmt(l.usd)}</td></tr>`;
+    });
+    html += `<tr><td>Crowd runs <span class="hint">40 VMs × 1 browser = 40 IPv4s; ephemeral</span></td><td>${crowdRuns} × ${fmt(crowdCost)}</td><td class="r">${fmt(crowdMonthly)}</td></tr>`;
+    html += `<tr class="total"><td>Total</td><td></td><td class="r">${fmt(total)}</td></tr>`;
+    $('breakdown').innerHTML = html;
+
+    // callouts
+    const c = $('capacityCallout');
+    if(alloc === 0){ c.innerHTML = `<div class="callout warn">No visitors allocated yet — add visitors to a region in section 1.</div>`; }
+    else if(warnings.length){ c.innerHTML = `<div class="callout bad"><b>Check configuration:</b><br>${warnings.map(w=>'• '+w).join('<br>')}</div>`; }
+    else { c.innerHTML = `<div class="callout ok"><b>Configuration looks sound:</b> ${alloc} browser visitors across ${regions.filter(r=>Math.max(0, parseInt($(r.key+'Visitors').value)||0)>0).length} region(s), ${cap} capacity. ${fmt(total)}/mo all-in.</div>`; }
+
+    const w = $('warnings');
+    const notes = [];
+    if(crowdRuns >= 100) notes.push(`At ${crowdRuns} Crowd runs/mo (${fmt(crowdMonthly)}), adding an owned /27 (32 IPv4s, ~€48/mo ≈ $56) to your current setup likely wins (~$148/mo fixed) — verify OVH/current pricing and justification.`);
+    if(crowdRuns > 0 && crowdRuns < 100) notes.push(`Ephemeral Crowd is cheaper than an owned block below ~100 runs/mo. Vultr 2 GB × 40 × 1 hr = ${fmt(40*0.014)}; boot/ready ~1–3 min.`);
+    if($('euPlan').value === 'oracle' || $('usPlan').value === 'oracle' || $('apacPlan').value === 'oracle') notes.push('Oracle Always Free is $0 but capacity/idle reclamation is not guaranteed; do not rely on it for paid tests.');
+    if(crowdRuns === 0) notes.push('Crowd runs are optional. IPv6 /64 gives unique IPs at ~$0 marginal cost where the target has AAAA (not Vercel).');
+    $('notes').innerHTML = notes.length ? notes.join(' ') : 'Adjust plans, regions, or run volume above.';
+
+    $('fxNote').textContent = `Hetzner EUR prices are converted at 1 EUR = ${fx.toFixed(2)} USD; Vultr/Oracle are USD list prices.`;
+  }
+
+  // init selects
+  fillSelect($('euPlan'), PLANS.eu);
+  fillSelect($('usPlan'), PLANS.us);
+  fillSelect($('apacPlan'), PLANS.apac);
+  fillSelect($('control'), PLANS.control);
+
+  document.querySelectorAll('.preset').forEach(b => b.addEventListener('click', () => setPreset(b.dataset.preset)));
+  document.querySelectorAll('input,select').forEach(el => el.addEventListener('input', () => {
+    document.querySelectorAll('.preset').forEach(b => b.classList.remove('active'));
+    calc();
+  }));
+  $('resetBtn').addEventListener('click', () => setPreset('recommended'));
+
+  setPreset('recommended');
+})();
+</script>
+</body>
+</html>

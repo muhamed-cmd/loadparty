@@ -1,0 +1,70 @@
+name: 'LoadParty Launch Test'
+description: 'Run a LoadParty crowd load test for a deployed URL and fail the workflow when performance budgets are missed.'
+author: 'LoadParty'
+branding:
+  icon: 'users'
+  color: 'purple'
+inputs:
+  api_url:
+    description: 'LoadParty control plane URL'
+    required: false
+    default: 'http://localhost:4310'
+  api_key:
+    description: 'LoadParty API token (create one in the dashboard under API tokens)'
+    required: true
+  url:
+    description: 'Public URL to test (must be verified on hosted LoadParty; preview hosts get a small sandbox)'
+    required: true
+  profile:
+    description: 'Test profile: launch, crowd or scale'
+    required: false
+    default: 'launch'
+  visitors:
+    description: 'Concurrent visitors (defaults: launch 40, crowd 40, scale 200)'
+    required: false
+  hold_seconds:
+    description: 'Hold duration in seconds'
+    required: false
+  ramp_seconds:
+    description: 'Ramp-up duration in seconds'
+    required: false
+  regions:
+    description: 'Comma-separated regions (e.g. eu,us)'
+    required: false
+  visibility:
+    description: 'private or public report visibility'
+    required: false
+    default: 'private'
+  budget_p95_ttfb:
+    description: 'Fail if p95 TTFB exceeds this many milliseconds'
+    required: false
+  budget_lcp_mobile:
+    description: 'Fail if mobile LCP p75 exceeds this many milliseconds'
+    required: false
+  budget_error_rate:
+    description: 'Fail if request failure rate exceeds this percent (e.g. 2)'
+    required: false
+  fail_on_caveats:
+    description: 'Fail unless the verdict is PASS'
+    required: false
+    default: 'false'
+  wait_seconds:
+    description: 'Maximum seconds to wait for the report'
+    required: false
+    default: '360'
+outputs:
+  run_id:
+    description: 'LoadParty run id'
+  report_url:
+    description: 'Shareable report URL'
+  verdict:
+    description: 'pass | caveats | fail | inconclusive'
+  p95_ttfb_ms:
+    description: 'p95 TTFB in milliseconds'
+  mobile_lcp_ms:
+    description: 'Mobile LCP p75 in milliseconds'
+  error_rate:
+    description: 'Request failure rate as a fraction'
+runs:
+  using: 'node20'
+  main: 'index.mjs'

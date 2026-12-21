@@ -1,0 +1,36 @@
+# Dependencies & builds
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Runtime state & SQLite databases
+data/
+.demo-data/
+demo-report/
+loadparty-report-*/
+
+# Environment secrets (keep example templates tracked)
+.env
+.env.*
+!.env.example
+deploy/private/.env
+deploy/private/soak-data/
+deploy/private/backups/
+!deploy/private/.env.private.example
+deploy/gcp/.env
+deploy/gcp/.credentials-*
+deploy/gcp/soak-data/
+deploy/gcp/backups/
+!deploy/gcp/.env.gcp.example
+
+# Generated test artifacts & logs
+tests/e2e/artifacts/
+coverage/
+*.log
+
+# OS / editor noise & sync conflict duplicates
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+"* [0-9].*"

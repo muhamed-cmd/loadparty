@@ -1,0 +1,262 @@
+#!/usr/bin/env node
+/**
+ * Browser E2E: landing, demo run, login, domain verification, launch test, report,
+ * API tokens, visibility, pricing, mobile responsiveness. Runs against the built app
+ * with an embedded probe and the built-in demo target. No third-party traffic.
+ */
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { chromium } from 'playwright';
+
+const root = resolve(process.cwd());
+const PORT = process.env.E2E_PORT || '4397';
+const base = `http://localhost:${PORT}`;
+const artifacts = join(root, 'tests/e2e/artifacts');
+const updateDocsShots = process.env.UPDATE_SCREENSHOTS === '1';
+const shots = updateDocsShots ? join(root, 'docs/screenshots') : artifacts;
+await mkdir(artifacts, { recursive: true });
+if (updateDocsShots) await mkdir(shots, { recursive: true });
+
+if (!existsSync(join(root, 'dist/server.js')) || !existsSync(join(root, 'dist/web/index.html'))) {
+  console.error('Build artifacts missing. Run `pnpm build` first.');
+  process.exit(2);
+}
+
+const dataDir = await mkdtemp(join(tmpdir(), 'loadparty-e2e-'));
+const env = {
+  ...process.env,
+  PORT,
+  HOST: '::',
+  PUBLIC_URL: base,
+  DATA_DIR: dataDir,
+  DEV_AUTH: 'true',
+  ALLOW_PRIVATE_TARGETS: 'true',
+  EGRESS_SOURCES: '127.0.0.1,::1',
+  DEMO_ENABLED: 'true',
+  DEMO_VISITORS: '8',
+  DEMO_HOLD_SECONDS: '8',
+  DEMO_RATE_LIMIT_SECONDS: '0',
+  DEMO_MAX_CONCURRENT: '2',
+  PROBE_LOCAL: 'true',
+  PROBE_REGION: 'eu',
+  PROBE_MAX_BROWSERS: '40',
+  PROBE_JOIN_TOKEN: 'e2e-join',
+};
+const server = spawn('node', ['dist/server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+let serverLog = '';
+server.stdout.on('data', (d) => { serverLog += String(d); });
+server.stderr.on('data', (d) => { serverLog += String(d); });
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitHealth() {
+  for (let i = 0; i < 80; i++) {
+    try {
+      const r = await fetch(`${base}/api/health`);
+      if (r.ok) {
+        for (let j = 0; j < 40; j++) {
+          const m = await (await fetch(`${base}/api/meta`)).json();
+          if (m.regions?.length > 0) return;
+          await sleep(400);
+        }
+        throw new Error('Server became healthy, but embedded probe did not register:\n' + serverLog.slice(-2500));
+      }
+    } catch (err) {
+      if (err instanceof Error && /embedded probe/.test(err.message)) throw err;
+    }
+    await sleep(500);
+  }
+  throw new Error('Server did not become healthy:\n' + serverLog.slice(-2500));
+}
+
+const results = [];
+let failed = false;
+function check(name, ok, detail = '') {
+  results.push({ name, ok, detail });
+  console.log(`  ${ok ? '✓' : '✗'} ${name}${detail ? ` — ${detail}` : ''}`);
+  if (!ok) failed = true;
+}
+
+async function noOverflow(page, label) {
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  check(`${label}: no horizontal overflow`, overflow <= 1, `${overflow}px`);
+}
+
+let browser;
+try {
+  await waitHealth();
+  await sleep(1200);
+  browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: 1 });
+  const page = await context.newPage();
+  const consoleErrors = [];
+  page.on('pageerror', (e) => consoleErrors.push(`pageerror: ${e.message}`));
+  page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(`console: ${m.text()}`); });
+
+  // ---------------- Landing ----------------
+  console.log('\n1. Landing');
+  await page.goto(base + '/', { waitUntil: 'networkidle' });
+  await page.waitForSelector('h1');
+  const heroText = await page.locator('h1').first().innerText();
+  check('hero headline renders', /first 40 visitors/i.test(heroText), heroText.trim());
+  check('demo CTA present', await page.getByRole('button', { name: /try the live demo/i }).isVisible());
+  check('sample report link present', await page.getByRole('link', { name: /sample report/i }).first().isVisible());
+  await noOverflow(page, 'Landing desktop');
+  await page.screenshot({ path: join(artifacts, 'landing-desktop.png'), fullPage: false });
+  await page.screenshot({ path: join(shots, 'landing-desktop.png'), fullPage: false });
+
+  // ---------------- Demo run (no auth) ----------------
+  console.log('\n2. Live demo run (no signup)');
+  await page.getByRole('button', { name: /try the live demo/i }).click();
+  await page.waitForURL(/\/app\/runs\//, { timeout: 15_000 });
+  const demoRunId = page.url().split('/app/runs/')[1].split(/[?#]/)[0];
+  check('demo navigates to live run', !!demoRunId, demoRunId);
+  await page.getByRole('link', { name: /view full report/i }).first().waitFor({ timeout: 90_000 });
+  await page.screenshot({ path: join(artifacts, 'live-run.png') });
+  await page.getByRole('link', { name: /view full report/i }).first().click();
+  await page.waitForURL(/\/r\//, { timeout: 20_000 });
+  await page.waitForLoadState('networkidle');
+  const demoReportText = await page.locator('body').innerText();
+  check('demo report renders verdict', /PASS|FAIL|INCONCLUSIVE|CAVEATS/i.test(demoReportText));
+  check('demo report contains fix prompts', /Paste into|Copy prompt|fix/i.test(demoReportText));
+  check('demo report contains method/honesty section', /What this test|doesn't prove|does not prove/i.test(demoReportText));
+  await noOverflow(page, 'Demo report desktop');
+  await page.screenshot({ path: join(artifacts, 'report-demo-desktop.png') });
+  await page.screenshot({ path: join(shots, 'report-desktop.png') });
+  const demoReportUrl = page.url();
+  check('demo report URL is shareable path', /\/r\/[A-Za-z0-9_-]+$/.test(new URL(demoReportUrl).pathname), new URL(demoReportUrl).pathname);
+
+  // Sample report page
+  await page.goto(base + '/sample', { waitUntil: 'networkidle' });
+  const sampleText = await page.locator('body').innerText();
+  check('sample report page renders', sampleText.length > 1000 && /LoadParty/i.test(sampleText));
+
+  // ---------------- Login + dashboard ----------------
+  console.log('\n3. Auth + dashboard + domain verification');
+  await page.goto(base + '/login', { waitUntil: 'networkidle' });
+  await page.fill('#login-email', 'founder@e2e.test');
+  await page.fill('#login-name', 'E2E Founder');
+  await page.locator('form button[type=submit]').click();
+  await page.waitForURL(/\/app$/, { timeout: 15_000 });
+  await page.getByRole('heading', { name: /run a launch test/i }).waitFor({ timeout: 15_000 });
+  check('login lands on dashboard', true);
+  await page.screenshot({ path: join(artifacts, 'dashboard-new-test.png') });
+  await page.screenshot({ path: join(shots, 'dashboard.png') });
+
+  // Domains tab: add + verify localhost via dev well-known route.
+  await page.getByRole('button', { name: /^domains$/i }).click();
+  await page.waitForSelector('#domain-input');
+  await page.fill('#domain-input', `${base}/demo-site/`);
+  await page.getByRole('button', { name: /add domain/i }).click();
+  await page.getByText('localhost', { exact: false }).first().waitFor({ timeout: 10_000 });
+  await page.getByRole('button', { name: /^verify$/i }).first().click();
+  await page.getByRole('button', { name: /check verification/i }).click();
+  await page.locator('.pill', { hasText: /^Verified$/ }).first().waitFor({ timeout: 15_000 });
+  check('domain added and verified via UI', true);
+  await page.screenshot({ path: join(artifacts, 'domains-verified.png') });
+
+  // ---------------- Launch test via UI ----------------
+  console.log('\n4. Launch test (6 real browsers)');
+  await page.getByRole('button', { name: /^new test$/i }).click();
+  await page.fill('#test-url', `${base}/demo-site/`);
+  await page.getByText(/is a verified domain/i).waitFor({ timeout: 10_000 });
+  await page.fill('#visitors', '6');
+  await page.fill('#hold', '8');
+  await page.getByRole('button', { name: /advanced/i }).click();
+  await page.fill('#ramp', '3');
+  await page.fill('#label', 'E2E launch check');
+  await page.locator('.region-chip', { hasText: /^eu/i }).first().click();
+  await page.getByRole('button', { name: /start launch test/i }).click();
+  await page.waitForURL(/\/app\/runs\//, { timeout: 15_000 });
+  const runId = page.url().split('/app/runs/')[1].split(/[?#]/)[0];
+  check('launch test started from dashboard', !!runId, runId);
+  await page.getByRole('link', { name: /view full report/i }).first().waitFor({ timeout: 90_000 });
+  await page.screenshot({ path: join(artifacts, 'live-run-auth.png') });
+  await page.getByRole('link', { name: /view full report/i }).first().click();
+  await page.waitForURL(/\/r\//, { timeout: 20_000 });
+  await page.waitForLoadState('networkidle');
+  const reportText = await page.locator('body').innerText();
+  check('launch report contains target + verdict', /localhost/i.test(reportText) && /PASS|FAIL|INCONCLUSIVE|CAVEATS/i.test(reportText));
+  check('launch report contains KPI metrics', /p95|TTFB|LCP|Failed requests/i.test(reportText));
+  check('launch report lists fixes or passed checks', /What to fix first|No launch-blocking issues|Checks/i.test(reportText));
+  await noOverflow(page, 'Launch report desktop');
+  await page.screenshot({ path: join(artifacts, 'report-launch-desktop.png') });
+  const launchReportUrl = page.url();
+
+  // ---------------- Runs tab: visibility ----------------
+  console.log('\n5. Runs history + visibility');
+  await page.goto(base + '/app', { waitUntil: 'networkidle' });
+  await page.getByRole('button', { name: /^runs$/i }).click();
+  await page.getByText('E2E launch check', { exact: false }).first().waitFor({ timeout: 10_000 });
+  const runCard = page.locator('.run-card', { hasText: 'E2E launch check' }).first();
+  await runCard.waitFor({ timeout: 10_000 });
+  const makePublic = runCard.getByRole('button', { name: /^public$/i });
+  if (await makePublic.count()) await makePublic.click();
+  await page.waitForTimeout(800);
+  // Logged-out context can now read the report.
+  const anon = await browser.newContext();
+  const anonPage = await anon.newPage();
+  const anonRes = await anonPage.goto(launchReportUrl, { waitUntil: 'domcontentloaded' });
+  check('public report is accessible logged-out', anonRes?.status() === 200, String(anonRes?.status()));
+  await anon.close();
+
+  // ---------------- API tokens ----------------
+  console.log('\n6. API tokens');
+  await page.getByRole('button', { name: /^api tokens$/i }).click();
+  await page.fill('#token-name', 'E2E token');
+  await page.getByRole('button', { name: /create token/i }).click();
+  await page.locator('.token-value').waitFor({ timeout: 10_000 });
+  const token = (await page.locator('.token-value').innerText()).trim();
+  check('token plaintext shown once', token.startsWith('lp_'), token.slice(0, 8) + '…');
+  const runsRes = await fetch(`${base}/api/runs`, { headers: { authorization: `Bearer ${token}` } });
+  const runsJson = await runsRes.json();
+  check('API token can list own runs', runsRes.status === 200 && runsJson.runs.some((r) => r.id === runId), `${runsJson.runs?.length} runs`);
+  await page.screenshot({ path: join(artifacts, 'api-tokens.png') });
+
+  // ---------------- Pricing ----------------
+  console.log('\n7. Pricing');
+  await page.goto(base + '/pricing', { waitUntil: 'networkidle' });
+  const pricingText = await page.locator('body').innerText();
+  check('pricing page shows plans and Launch Pack', /Founder|Launch Pack/i.test(pricingText) && /19/.test(pricingText));
+  await page.screenshot({ path: join(artifacts, 'pricing.png') });
+
+  // ---------------- Mobile ----------------
+  console.log('\n8. Mobile responsiveness');
+  const mobile = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  const mpage = await mobile.newPage();
+  await mpage.goto(base + '/', { waitUntil: 'networkidle' });
+  await noOverflow(mpage, 'Landing mobile');
+  await mpage.screenshot({ path: join(artifacts, 'landing-mobile.png') });
+  await mpage.screenshot({ path: join(shots, 'landing-mobile.png') });
+  await mpage.goto(demoReportUrl, { waitUntil: 'networkidle' });
+  await noOverflow(mpage, 'Report mobile');
+  await mpage.screenshot({ path: join(artifacts, 'report-mobile.png') });
+  await mpage.screenshot({ path: join(shots, 'report-mobile.png') });
+  await mobile.close();
+
+  check('no uncaught browser errors', consoleErrors.length === 0, consoleErrors.slice(0, 3).join(' | '));
+
+  await context.close();
+  await writeFile(join(artifacts, 'e2e-results.json'), JSON.stringify({ base, runId, demoRunId, checks: results, consoleErrors, timestamp: new Date().toISOString() }, null, 2));
+  console.log(failed ? '\nBrowser E2E: FAILURES\n' : '\nBrowser E2E: PASS\n');
+  await browser.close();
+  server.kill('SIGTERM');
+  await sleep(500);
+  await rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  process.exit(failed ? 1 : 0);
+} catch (err) {
+  console.error('\nBrowser E2E error:', err?.message || err);
+  console.error('Server log tail:\n' + serverLog.slice(-2500));
+  try {
+    if (browser) await browser.close();
+  } catch {}
+  try {
+    await writeFile(join(artifacts, 'e2e-results.json'), JSON.stringify({ error: err?.message || String(err), checks: results, serverLog: serverLog.slice(-5000) }, null, 2));
+  } catch {}
+  server.kill('SIGTERM');
+  await sleep(500);
+  await rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  process.exit(1);
+}

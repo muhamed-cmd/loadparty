@@ -1,0 +1,72 @@
+{
+  "name": "loadparty",
+  "version": "0.1.0",
+  "description": "Open-source crowd load test: 40 real visitors from different IPs, a plain-English launch report.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "private": false,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/muhamed-cmd/loadparty.git"
+  },
+  "homepage": "https://github.com/muhamed-cmd/loadparty#readme",
+  "bugs": {
+    "url": "https://github.com/muhamed-cmd/loadparty/issues"
+  },
+  "bin": {
+    "loadparty": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "public",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "tsx src/server/index.ts",
+    "dev:web": "vite",
+    "build": "rm -rf dist && pnpm run build:web && pnpm run build:node",
+    "build:web": "vite build",
+    "build:node": "tsup",
+    "prepack": "pnpm run build",
+    "start": "node dist/server.js",
+    "cli": "tsx src/cli/index.ts",
+    "probe": "tsx src/probe/cli.ts",
+    "sample:report": "tsx tests/report/save-sample.ts",
+    "demo:assets": "node scripts/generate-demo-assets.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "node tests/e2e/run-e2e.mjs",
+    "test:all": "pnpm run typecheck && pnpm run test && pnpm run build && pnpm run test:e2e && pnpm run test:integrations && pnpm run test:load",
+    "demo": "node scripts/demo.mjs",
+    "test:load": "node tests/e2e/load-40.mjs",
+    "test:integrations": "node tests/e2e/action-cli.mjs",
+    "test:private": "vitest run tests/integration/private.test.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.19.6",
+    "commander": "^14.0.2",
+    "dotenv": "^17.2.3",
+    "hono": "^4.10.6",
+    "playwright": "1.63.0",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "@types/react": "^19.2.2",
+    "@types/react-dom": "^19.2.2",
+    "@vitejs/plugin-react": "^5.1.1",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "tsup": "^8.5.0",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.2",
+    "vitest": "^4.0.8"
+  }
+}

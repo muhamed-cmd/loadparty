@@ -1,0 +1,18 @@
+# LoadParty
+
+> Open-source crowd load test: 40 real visitors from different IPs hit your site at once, then a plain-English report shows what broke and what to fix.
+
+LoadParty is a launch-day load test for sites built with AI tools. It runs real Chromium browsers from multiple regions and source IPs, measures latency, errors and Core Web Vitals under concurrency, and returns a prioritized report with copy-paste AI fix prompts.
+
+## Key links
+- Website: https://loadparty.dev
+- GitHub: https://github.com/muhamed-cmd/loadparty
+- API docs: https://github.com/muhamed-cmd/loadparty/blob/main/docs/API.md
+- GCP hosting guide: https://github.com/muhamed-cmd/loadparty/blob/main/docs/GCP-HOSTING.md
+- Health & metadata: GET /api/health, GET /api/meta
+- Sample report: /sample
+- Demo (no signup on public instances): POST /api/demo
+
+## For AI agents
+- CLI: `npx loadparty test <url> --i-own-this-site` (local) or `loadparty test <url> --api-key $LOADPARTY_API_KEY` (hosted)
+- Only test sites you own or are authorized to test. Hosted runs require domain verification; preview hosts (Vercel, Netlify, Cloud Run, Firebase Hosting, Lovable) get a small sandbox.
