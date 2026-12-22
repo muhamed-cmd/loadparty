@@ -122,7 +122,7 @@ export class GceFleet {
   private async metadata(path: string): Promise<string> {
     const res = await this.fetchImpl(`${this.metadataBase}/${path}`, {
       headers: { 'Metadata-Flavor': 'Google' },
-      signal: AbortSignal.timeout(3_000),
+      signal: AbortSignal.timeout(5_000),
     });
     if (!res.ok) throw new Error(`metadata ${path} HTTP ${res.status}`);
     return res.text();

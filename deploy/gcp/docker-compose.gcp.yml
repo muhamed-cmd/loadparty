@@ -35,8 +35,10 @@ services:
       PORT: "4310"
       HOST: "::"
       DATA_DIR: /data
-    ports:
-      - "${BIND_HOST:-127.0.0.1}:4310:4310"
+    # Host networking gives direct access to the GCE metadata server (169.254.169.254) for
+    # on-demand EU probe start/stop, binds :4310 on the VPC NIC for IAP & remote probes, and
+    # eliminates Docker bridge MTU overhead. Perimeter access is enforced by VPC firewall rules.
+    network_mode: host
     volumes:
       - loadparty-data:/data
     restart: unless-stopped
@@ -66,8 +68,9 @@ services:
       - path: .env
         required: true
     environment:
-      SOAK_API_URL: http://app:4310
+      SOAK_API_URL: http://127.0.0.1:4310
       SOAK_STATE_DIR: /var/lib/loadparty-soak
+    network_mode: host
     volumes:
       - loadparty-data:/data:ro
       - ./soak-data:/var/lib/loadparty-soak
