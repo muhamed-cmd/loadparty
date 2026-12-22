@@ -6,7 +6,7 @@
 # ONLY on this VM so the control plane can start it on click and stop it when idle.
 #
 # Usage:
-#   PROJECT_ID=loadparty-soak-2026 PROBE_JOIN_TOKEN=<token> bash deploy/gcp/provision-eu-probe.sh
+#   PROJECT_ID=YOUR_GCP_PROJECT_ID PROBE_JOIN_TOKEN=<token> bash deploy/gcp/provision-eu-probe.sh
 set -euo pipefail
 
 PROJECT_ID="${PROJECT_ID:?PROJECT_ID is required}"
