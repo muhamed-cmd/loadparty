@@ -14,7 +14,7 @@ export interface Fixture {
   /** http://localhost:PORT/api/ip */
   echoUrl: string;
   port: number;
-  seen: { path: string; source: string }[];
+  seen: { path: string; source: string; headers: Record<string, string | string[] | undefined> }[];
   close: () => Promise<void>;
 }
 
@@ -24,11 +24,11 @@ const IMG = Buffer.from(
 );
 
 export function startFixture(): Promise<Fixture> {
-  const seen: { path: string; source: string }[] = [];
+  const seen: Fixture['seen'] = [];
   const server = http.createServer((req, res) => {
     let ip = req.socket.remoteAddress ?? '';
     if (ip.startsWith('::ffff:')) ip = ip.slice('::ffff:'.length);
-    seen.push({ path: req.url ?? '/', source: ip });
+    seen.push({ path: req.url ?? '/', source: ip, headers: { ...req.headers } });
 
     if (req.url === '/api/ip') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });

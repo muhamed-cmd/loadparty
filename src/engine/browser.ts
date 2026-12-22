@@ -11,6 +11,7 @@ import { newId } from '../core/format.js';
 import { isSameSiteHost } from '../core/net-safety.js';
 import type { BrowserSession, Cohort, DeviceClass, JobSpec, ResourceItem, SessionError } from '../core/types.js';
 import type { EgressEntry, EgressPlan, TargetInfo } from './egress.js';
+import { pickPersona, userAgentOverride, type BrowserPersona } from './persona.js';
 import { RunState } from './state.js';
 import { endpointPath, hostOf, isBlockedHostname, isPrivateAddress, normalizeIp } from './support.js';
 
@@ -28,6 +29,21 @@ export const CHROMIUM_ARGS = [
 
 export function isMobileVisitor(globalIndex: number, mobileShare: number): boolean {
   return Math.floor((globalIndex + 1) * mobileShare) > Math.floor(globalIndex * mobileShare);
+}
+
+const TRANSIENT_NAV_ERROR =
+  /timeout|ERR_TIMED_OUT|ERR_CONNECTION_(RESET|CLOSED|REFUSED|TIMED_OUT|ABORTED|FAILED)|ERR_NETWORK_CHANGED|ERR_EMPTY_RESPONSE|ERR_HTTP2_|ERR_QUIC_|ERR_SSL_PROTOCOL_ERROR|ERR_NAME_NOT_RESOLVED|ERR_ADDRESS_UNREACHABLE|ERR_INTERNET_DISCONNECTED|ECONNRESET|socket hang up/i;
+
+/**
+ * True when a session never received a main-document response because of a transient
+ * network/timeout problem. HTTP error responses (4xx/5xx) and safety-guard blocks are real
+ * results and are never retried.
+ */
+export function isTransientFailure(session: Pick<BrowserSession, 'ok' | 'status' | 'errors' | 'error'>): boolean {
+  if (session.ok || session.status != null) return false;
+  const messages = [session.error ?? '', ...session.errors.map((e) => `${e.kind}:${e.message ?? ''}`)];
+  if (messages.some((m) => /ERR_ACCESS_DENIED|ERR_BLOCKED_BY/i.test(m))) return false;
+  return messages.some((m) => TRANSIENT_NAV_ERROR.test(m)) || session.errors.some((e) => e.kind === 'timeout');
 }
 
 const NAV_TIMEOUT_MS = 30_000;
@@ -416,6 +432,13 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
   let egressCursor = 0;
 
   const browser: Browser = await chromium.launch({ headless: true, args: CHROMIUM_ARGS });
+  const browserVersion = (() => {
+    try {
+      return browser.version();
+    } catch {
+      return undefined;
+    }
+  })();
   state.onForceAbort = () => {
     void browser.close().catch(() => undefined);
   };
@@ -470,15 +493,28 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
     let page: Page | null = null;
     state.beginSession();
     try {
+      const persona: BrowserPersona = pickPersona({
+        region: job.region,
+        device,
+        seed: `${job.runId}:${globalIndex}:${sessionIndex}`,
+        browserVersion,
+      });
+      rec.persona = {
+        locale: persona.locale,
+        timezoneId: persona.timezoneId,
+        platform: persona.platformLabel,
+        viewport: `${persona.viewport.width}x${persona.viewport.height}@${persona.deviceScaleFactor}`,
+      };
       const contextOptions: BrowserContextOptions = {
         acceptDownloads: false,
-        viewport: device === 'mobile' ? { width: 390, height: 844 } : { width: 1366, height: 768 },
-        deviceScaleFactor: device === 'mobile' ? 2 : 1,
-        isMobile: device === 'mobile',
-        hasTouch: device === 'mobile',
-        locale: 'en-US',
-        timezoneId: 'America/New_York',
-        userAgent: device === 'mobile' ? MOBILE_UA : DESKTOP_UA,
+        viewport: persona.viewport,
+        screen: persona.screen,
+        deviceScaleFactor: persona.deviceScaleFactor,
+        isMobile: persona.isMobile,
+        hasTouch: persona.hasTouch,
+        locale: persona.locale,
+        timezoneId: persona.timezoneId,
+        userAgent: persona.userAgent,
       };
       if (entry.kind === 'bind' && entry.proxyServer) contextOptions.proxy = { server: entry.proxyServer };
       else if (entry.kind === 'proxy' && entry.proxyUrl) {
@@ -489,6 +525,23 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
       state.activeContexts.add(context);
       page = await context.newPage();
       const mainFrame = page.mainFrame();
+
+      // One CDP session per page: consistent UA Client Hints + navigator.platform, and mobile throttling.
+      try {
+        const cdp = await context.newCDPSession(page);
+        await cdp.send('Emulation.setUserAgentOverride', userAgentOverride(persona));
+        if (device === 'mobile') {
+          await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+          await cdp.send('Network.emulateNetworkConditions', {
+            offline: false,
+            latency: 150,
+            downloadThroughput: Math.round((1.6 * 1024 * 1024) / 8),
+            uploadThroughput: Math.round((750 * 1024) / 8),
+          });
+        }
+      } catch (err) {
+        log(`CDP persona/throttling setup failed for session ${rec.id}: ${(err as Error).message}`);
+      }
 
       if (!job.allowPrivateTargets) {
         await installBrowserSafetyGuard(context, mainFrame, target.host, hostSafetyCache, !!job.allowCrossSiteRedirects);
@@ -510,21 +563,6 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
       });
 
       await context.addInitScript(INIT_SCRIPT);
-
-      if (device === 'mobile') {
-        try {
-          const cdp = await context.newCDPSession(page);
-          await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
-          await cdp.send('Network.emulateNetworkConditions', {
-            offline: false,
-            latency: 150,
-            downloadThroughput: Math.round((1.6 * 1024 * 1024) / 8),
-            uploadThroughput: Math.round((750 * 1024) / 8),
-          });
-        } catch (err) {
-          log(`CDP throttling failed for session ${rec.id}: ${(err as Error).message}`);
-        }
-      }
 
       rec.egressIp = entry.info.observedIp ?? entry.localAddress;
       rec.egressSource = entry.info.source;
@@ -627,15 +665,32 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
     const globalIndex = job.visitorStart + vuIndex;
     const device: DeviceClass = isMobileVisitor(globalIndex, job.mobileShare) ? 'mobile' : 'desktop';
     const startDelay = job.profile.rampSeconds * (vuIndex / Math.max(1, visitors)) * 1000;
+    const maxSessions = job.profile.maxSessionsPerVisitor && job.profile.maxSessionsPerVisitor > 0
+      ? job.profile.maxSessionsPerVisitor
+      : Infinity;
     await state.sleepUntil(t0 + startDelay);
     let localIndex = 0;
     while (!state.aborted && Date.now() < holdEnd && Date.now() < state.deadlineAt) {
       const entry = pickEgress();
-      const session = await runSession(vuIndex, globalIndex, device, localIndex, entry);
+      let session = await runSession(vuIndex, globalIndex, device, localIndex, entry);
+      if (
+        job.profile.retryTransient &&
+        isTransientFailure(session) &&
+        !state.aborted &&
+        Date.now() + sessionBudgetMs < state.deadlineAt
+      ) {
+        log(`session ${session.id} hit a transient error; retrying once`);
+        await state.sleep(1_500);
+        if (!state.aborted) {
+          const retry = await runSession(vuIndex, globalIndex, device, localIndex, entry);
+          retry.attempts = 2;
+          session = retry;
+        }
+      }
       sessions.push(session);
       localIndex++;
       state.browserSessions++;
-      if (state.aborted) break;
+      if (state.aborted || localIndex >= maxSessions) break;
       const thinkMin = job.profile.thinkMinSeconds * 1000;
       const thinkMax = job.profile.thinkMaxSeconds * 1000;
       const thinkMs = thinkMin + Math.random() * Math.max(0, thinkMax - thinkMin);

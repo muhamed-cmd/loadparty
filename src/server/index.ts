@@ -8,6 +8,7 @@ import { createApp, type AppContext } from './app.js';
 import { loadConfig, validatePrivateConfig, type Config } from './config.js';
 import { getOrCreateSessionSecret, openDb, type Db } from './db.js';
 import { resetDemoState } from './demo.js';
+import { GceFleet, type FleetDeps } from './fleet.js';
 import { watchdog } from './scheduler.js';
 
 export interface RunningServer {
@@ -19,7 +20,12 @@ export interface RunningServer {
   url: string;
 }
 
-export async function startServer(overrides: Partial<Config> = {}): Promise<RunningServer> {
+export interface StartServerDeps {
+  /** Test hook: stub the Compute Engine / metadata calls of the on-demand fleet. */
+  fleetDeps?: FleetDeps;
+}
+
+export async function startServer(overrides: Partial<Config> = {}, deps: StartServerDeps = {}): Promise<RunningServer> {
   const config = loadConfig(overrides);
   validatePrivateConfig(config);
   mkdirSync(config.dataDir, { recursive: true });
@@ -35,6 +41,7 @@ export async function startServer(overrides: Partial<Config> = {}): Promise<Runn
     config,
     rootDir: resolve(process.cwd()),
     onDemoReset: () => resetDemoState(),
+    fleet: config.fleet ? new GceFleet(config.fleet, deps.fleetDeps) : undefined,
   };
   const app = createApp(ctx);
   const server = serve({ fetch: app.fetch, port: config.port, hostname: config.host });
@@ -81,8 +88,22 @@ export async function startServer(overrides: Partial<Config> = {}): Promise<Runn
   }, 5000);
   dog.unref?.();
 
+  let fleetTimer: NodeJS.Timeout | undefined;
+  if (ctx.fleet) {
+    const fleet = ctx.fleet;
+    console.log(
+      `[loadparty] on-demand ${fleet.region} probe VM: ${fleet.cfg.instance} (${fleet.cfg.zone}), idle stop after ${fleet.cfg.idleStopMinutes} min`,
+    );
+    void fleet.refresh(true);
+    fleetTimer = setInterval(() => {
+      fleet.idleTick(db).catch((err) => console.error('[loadparty] fleet idle tick error:', err));
+    }, 30_000);
+    fleetTimer.unref?.();
+  }
+
   const close = async () => {
     clearInterval(dog);
+    if (fleetTimer) clearInterval(fleetTimer);
     if (probe) await probe.stop();
     await new Promise<void>((r) => server.close(() => r()));
     try {

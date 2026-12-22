@@ -18,6 +18,7 @@ import type {
 } from '../core/types.js';
 import { DESKTOP_UA, installBrowserSafetyGuard } from './browser.js';
 import { protocolViaFor, type EgressEntry, type EgressPlan, type TargetInfo } from './egress.js';
+import { pickPersona } from './persona.js';
 import { RunState } from './state.js';
 import { endpointPath, isBlockedHostname, isPrivateAddress, normalizeIp, requestVia, sleep, type ViaOptions } from './support.js';
 
@@ -84,12 +85,22 @@ export async function recordScenario(
   log: (m: string) => void,
 ): Promise<Scenario | null> {
   const allowPrivate = !!job.allowPrivateTargets;
+  let browserVersion: string | undefined;
+  try {
+    browserVersion = browser.version();
+  } catch {
+    browserVersion = undefined;
+  }
+  const persona = pickPersona({ region: job.region, device: 'desktop', seed: `${job.runId}:protocol`, browserVersion });
   const context = await browser.newContext({
     acceptDownloads: false,
-    viewport: { width: 1366, height: 768 },
-    locale: 'en-US',
-    timezoneId: 'America/New_York',
-    userAgent: DESKTOP_UA,
+    viewport: persona.viewport,
+    screen: persona.screen,
+    deviceScaleFactor: persona.deviceScaleFactor,
+    locale: persona.locale,
+    timezoneId: persona.timezoneId,
+    userAgent: persona.userAgent,
+    extraHTTPHeaders: { 'Accept-Language': persona.acceptLanguage },
   });
   try {
     const page = await context.newPage();
@@ -129,6 +140,7 @@ export async function recordScenario(
       durationMs: Date.now() - start,
       requests: requests.slice(0, 250),
       note: 'GET-only recording; no cookies or auth headers stored.',
+      browserVersion,
     };
   } finally {
     await context.close().catch(() => undefined);
@@ -220,7 +232,16 @@ export async function runProtocolLoop(opts: ProtocolLoopOptions): Promise<Protoc
   const protocolVUs = Math.max(0, job.protocolVisitors);
   if (!protocolVUs || !scenario) return summary;
 
-  const runHeaders: Record<string, string> = {};
+  const replayPersona = pickPersona({
+    region: job.region,
+    device: 'desktop',
+    seed: `${job.runId}:protocol`,
+    browserVersion: scenario.browserVersion,
+  });
+  const runHeaders: Record<string, string> = {
+    'user-agent': replayPersona.userAgent,
+    'accept-language': replayPersona.acceptLanguage,
+  };
   const subresources = scenario.requests.filter((r) => {
     if (!isReplayableRequestUrl(r.url, allowPrivateTargets)) return false;
     try {

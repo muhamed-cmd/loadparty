@@ -1,0 +1,51 @@
+# LoadParty — on-demand EU probe VM (europe-west3) for the one-click "50 EU visitors" preset.
+#
+# Started by deploy/gcp/probe-startup.sh on every boot. The control plane (loadparty-soak-vm)
+# starts this VM when someone clicks the button and stops it again after it has been idle.
+#
+#   docker compose -f deploy/gcp/docker-compose.probe.yml --env-file deploy/gcp/.env.probe up -d --no-build
+name: loadparty-probe
+
+services:
+  probe:
+    image: loadparty/loadparty:local
+    pull_policy: never
+    command:
+      - node
+      - dist/probe.js
+      - --server
+      - ${LP_SERVER:?LP_SERVER is required}
+      - --token
+      - ${LP_TOKEN:?LP_TOKEN is required}
+      - --region
+      - ${LP_REGION:-eu}
+      - --name
+      - ${LP_NAME:-gce-eu-probe}
+      - --max-browsers
+      - ${LP_MAX_BROWSERS:-60}
+      - --verbose
+    environment:
+      NODE_ENV: production
+      PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+      # Public IP echo so reports show the VM's real public egress IP (the control plane only
+      # sees its private VPC address). Empty = use the control plane's /api/ip.
+      PROBE_ECHO_URL: ${LP_ECHO_URL:-}
+      PROBE_IPV4: ${LP_IPV4:-}
+    # Host networking: no bridge MTU mismatch (GCE VPC = 1460) and the VM's own egress IP.
+    network_mode: host
+    init: true
+    shm_size: "4gb"
+    pids_limit: 8192
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    stop_grace_period: 30s
+    restart: unless-stopped
+    healthcheck:
+      disable: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "4"

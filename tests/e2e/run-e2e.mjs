@@ -46,8 +46,11 @@ const env = {
   QUICK_TEST_RATE_LIMIT_SECONDS: '0',
   PROBE_LOCAL: 'true',
   PROBE_REGION: 'eu',
-  PROBE_MAX_BROWSERS: '40',
+  PROBE_MAX_BROWSERS: '60',
   PROBE_JOIN_TOKEN: 'e2e-join',
+  EU50_VISITORS: '6',
+  EU50_RAMP_SECONDS: '2',
+  EU50_HOLD_SECONDS: '8',
 };
 const server = spawn('node', ['dist/server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
 let serverLog = '';
@@ -106,6 +109,7 @@ try {
   const heroText = await page.locator('h1').first().innerText();
   check('hero headline renders', /first 40 visitors/i.test(heroText), heroText.trim());
   check('hero instant URL input present', await page.locator('#hero-url').isVisible());
+  check('hero EU preset button present', await page.locator('[data-testid="preset-eu50"]').isVisible());
   check('demo CTA present', await page.getByRole('button', { name: /try the live demo/i }).isVisible());
   check('sample report link present', await page.getByRole('link', { name: /sample report/i }).first().isVisible());
   await noOverflow(page, 'Landing desktop');
@@ -168,25 +172,26 @@ try {
     (await page.locator('.region-chip').count()) === 0 &&
     (await page.getByRole('button', { name: /^domains$/i }).count()) === 0;
   check('all technical control parameters and Domains setup tab removed', noControlKnobs);
+  check('dashboard EU preset button present', await page.locator('[data-testid="preset-eu50"]').isVisible());
   await page.screenshot({ path: join(artifacts, 'dashboard-new-test.png') });
   if (updateDocsShots) await page.screenshot({ path: join(shots, 'dashboard.png') });
 
-  // ---------------- Launch test via URL-only Dashboard ----------------
-  console.log('\n4. Dashboard URL-only launch test (6 real browsers)');
+  // ---------------- One-click EU preset test from Dashboard ----------------
+  console.log('\n4. Dashboard one-click EU preset test (6 exact Chrome views)');
   await page.fill('#test-url', `${base}/demo-site/`);
-  await page.getByRole('button', { name: /^test site$/i }).click();
+  await page.locator('[data-testid="preset-eu50"]').click();
   await page.waitForURL(/\/app\/runs\//, { timeout: 15_000 });
   const runId = page.url().split('/app/runs/')[1].split(/[?#]/)[0];
-  check('launch test started by dropping URL alone', !!runId, runId);
+  check('EU preset test started on single click', !!runId, runId);
   await page.getByRole('link', { name: /view full report/i }).first().waitFor({ timeout: 90_000 });
   await page.screenshot({ path: join(artifacts, 'live-run-auth.png') });
   await page.getByRole('link', { name: /view full report/i }).first().click();
   await page.waitForURL(/\/r\//, { timeout: 20_000 });
   await page.waitForLoadState('networkidle');
   const reportText = await page.locator('body').innerText();
-  check('launch report contains target + verdict', /localhost/i.test(reportText) && /PASS|FAIL|INCONCLUSIVE|CAVEATS/i.test(reportText));
-  check('launch report contains KPI metrics', /p95|TTFB|LCP|Failed requests/i.test(reportText));
-  check('launch report lists fixes or passed checks', /What to fix first|No launch-blocking issues|Checks/i.test(reportText));
+  check('EU preset report contains target + verdict', /localhost/i.test(reportText) && /PASS|FAIL|INCONCLUSIVE|CAVEATS/i.test(reportText));
+  check('EU preset report contains KPI metrics', /p95|TTFB|LCP|Failed requests/i.test(reportText));
+  check('EU preset report lists fixes or passed checks', /What to fix first|No launch-blocking issues|Checks/i.test(reportText));
   await noOverflow(page, 'Launch report desktop');
   await page.screenshot({ path: join(artifacts, 'report-launch-desktop.png') });
   const launchReportUrl = page.url();

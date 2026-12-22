@@ -11,6 +11,8 @@ export interface ProbeOptions {
   ipv6Prefix?: string;
   egressSources?: string[];
   maxBrowsers?: number;
+  /** Override the IP-echo URL used to verify this probe's egress IP (e.g. a public echo). */
+  echoUrl?: string;
   version?: string;
   /** Exit after completing one job. */
   once?: boolean;
@@ -26,6 +28,27 @@ export interface ProbeHandle {
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+const LOOPBACK_HOST = /^(localhost|127\.\d+\.\d+\.\d+|\[?::1\]?|0\.0\.0\.0)$/i;
+
+/**
+ * The control plane builds the echo URL from its own PUBLIC_URL, which is often
+ * http://localhost:4310 behind a tunnel. A remote probe cannot reach that, so it
+ * uses its configured override or the control-plane URL it is connected to.
+ */
+export function resolveEchoUrl(jobEchoUrl: string, serverBase: string, override?: string): string {
+  if (override) return override;
+  try {
+    const echo = new URL(jobEchoUrl);
+    const server = new URL(serverBase);
+    if (LOOPBACK_HOST.test(echo.hostname) && !LOOPBACK_HOST.test(server.hostname)) {
+      return `${server.origin}/api/ip`;
+    }
+  } catch {
+    /* keep the job's URL */
+  }
+  return jobEchoUrl;
+}
 
 async function postWithRetry(
   url: string,
@@ -173,10 +196,11 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
             await waitStoppable(600);
             continue;
           }
-          const job: JobSpec =
+          const claimed: JobSpec =
             !data.job.egressSources?.length && opts.egressSources?.length
               ? { ...data.job, egressSources: opts.egressSources }
               : data.job;
+          const job: JobSpec = { ...claimed, echoUrl: resolveEchoUrl(claimed.echoUrl, base, opts.echoUrl) };
           currentJobId = job.jobId;
           log(`claimed job ${job.jobId} (${job.region}, ${job.visitors} browser / ${job.protocolVisitors} protocol)`);
 

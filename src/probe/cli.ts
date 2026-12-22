@@ -15,6 +15,7 @@ export async function probeCommand(argv = process.argv): Promise<void> {
     .option('--ipv4 <ip>', 'Probe public IPv4 (optional)', process.env.PROBE_IPV4)
     .option('--ipv6-prefix <cidr>', 'Routed IPv6 /64 or /96 prefix for source-IP rotation', process.env.PROBE_IPV6_PREFIX)
     .option('--egress-sources <ips>', 'Comma-separated egress source IPs (owned /27, local loopback pool)', process.env.EGRESS_SOURCES)
+    .option('--echo-url <url>', 'IP echo URL used to verify the egress IP (default: control plane /api/ip)', process.env.PROBE_ECHO_URL)
     .option('--max-browsers <n>', 'Concurrent browser contexts this probe can host', (v) => Number(v), Number(process.env.PROBE_MAX_BROWSERS || 40))
     .option('--once', 'Run exactly one job and exit (for ephemeral crowd VMs)', false)
     .option('--verbose', 'Verbose logging', false)
@@ -33,6 +34,7 @@ export async function probeCommand(argv = process.argv): Promise<void> {
               .filter(Boolean)
           : undefined,
         maxBrowsers: opts.maxBrowsers,
+        echoUrl: opts.echoUrl || undefined,
         once: !!opts.once,
         verbose: !!opts.verbose,
         version: BRAND.version,

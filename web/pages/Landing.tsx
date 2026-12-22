@@ -1,6 +1,8 @@
 import { useState, type FormEvent } from 'react';
 import type { MetaResponse } from '@core/types';
-import { api } from '../lib/api';
+import { api, isWarming } from '../lib/api';
+import { usePresetLaunch } from '../lib/usePresetLaunch';
+import { PresetButton, PresetProgress, findPreset } from '../components/PresetLaunch';
 import { GITHUB_REPO, LAUNCH_PACK } from '../lib/constants';
 import { normalizeUrl } from '../lib/format';
 import { planList } from '../lib/plans';
@@ -65,6 +67,26 @@ function Hero({ meta }: { meta: MetaResponse | null }) {
 
   const privateMode = meta?.auth.privateMode ?? false;
   const demoNeedsSignIn = privateMode && !user;
+  const eu50 = findPreset(meta?.quickTest?.presets);
+  const presetRun = usePresetLaunch();
+
+  async function onPresetClick() {
+    setDemoError(null);
+    let target: string;
+    try {
+      target = normalizeUrl(heroUrl);
+    } catch (err) {
+      setDemoError(err instanceof Error ? err.message : 'Enter a valid URL like https://yoursite.com');
+      return;
+    }
+    if (privateMode && !user) {
+      const next = `/app?url=${encodeURIComponent(target)}&preset=eu50`;
+      navigate(`/login?next=${encodeURIComponent(next)}`);
+      return;
+    }
+    const runId = await presetRun.launch(target, 'eu50');
+    if (runId) navigate(`/app/runs/${runId}`);
+  }
 
   async function onQuickSubmit(e: FormEvent) {
     e.preventDefault();
@@ -85,6 +107,7 @@ function Hero({ meta }: { meta: MetaResponse | null }) {
     setUrlLoading(true);
     try {
       const res = await api.quickTest(target);
+      if (isWarming(res)) throw new Error(res.message);
       navigate(`/app/runs/${res.run.id}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not start test. Please try again.';
@@ -139,6 +162,7 @@ function Hero({ meta }: { meta: MetaResponse | null }) {
                 onChange={(e) => {
                   setHeroUrl(e.target.value);
                   if (demoError) setDemoError(null);
+                  if (presetRun.error) presetRun.clearError();
                 }}
               />
               <Button
@@ -146,12 +170,32 @@ function Hero({ meta }: { meta: MetaResponse | null }) {
                 variant="primary"
                 size="lg"
                 loading={urlLoading}
-                disabled={demoLoading}
+                disabled={demoLoading || presetRun.busy}
                 icon={!urlLoading ? <Zap size={17} /> : undefined}
               >
                 Test site
               </Button>
             </div>
+            {eu50 ? (
+              <div className="preset-row">
+                <PresetButton
+                  preset={eu50}
+                  size="md"
+                  busy={presetRun.busy}
+                  disabled={urlLoading || demoLoading}
+                  onClick={() => void onPresetClick()}
+                />
+                <span className="preset-hint">One click · {eu50.visitors} real Chrome sessions from the EU</span>
+              </div>
+            ) : null}
+            {presetRun.busy ? (
+              <PresetProgress
+                message={presetRun.message}
+                elapsedSeconds={presetRun.elapsedSeconds}
+                warmupSeconds={eu50?.warmupSeconds ?? 75}
+                onCancel={presetRun.cancel}
+              />
+            ) : null}
           </form>
 
           <div className="hero-ctas">
@@ -175,9 +219,9 @@ function Hero({ meta }: { meta: MetaResponse | null }) {
               See a sample report <ArrowRight size={14} />
             </a>
           </div>
-          {demoError ? (
+          {demoError || presetRun.error ? (
             <p className="hero-error" role="alert">
-              {demoError}
+              {demoError ?? presetRun.error}
             </p>
           ) : null}
           <p className="trust-row" aria-label="Trust signals">

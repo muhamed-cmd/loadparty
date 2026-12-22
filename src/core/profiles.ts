@@ -102,6 +102,10 @@ export interface ResolveProfileOptions {
   sandbox?: boolean;
   /** Demo runs get a lighter profile so the demo is quick and cheap. */
   demo?: boolean;
+  /** Exact-count mode: each visitor runs at most N sessions (1 = one page view per visitor). */
+  maxSessionsPerVisitor?: number;
+  /** Retry a session once on a transient navigation failure. */
+  retryTransient?: boolean;
 }
 
 export interface ResolveProfileResult {
@@ -237,6 +241,10 @@ export function resolveProfile(
       ipMode,
       abort,
       sessionTimeoutMs: TEST_DEFAULTS.sessionTimeoutMs,
+      ...(opts.maxSessionsPerVisitor && opts.maxSessionsPerVisitor > 0
+        ? { maxSessionsPerVisitor: Math.max(1, Math.min(100, Math.round(opts.maxSessionsPerVisitor))) }
+        : {}),
+      ...(opts.retryTransient ? { retryTransient: true } : {}),
     },
     warnings,
   };

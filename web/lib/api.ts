@@ -7,10 +7,16 @@ import type {
   MeResponse,
   MetaResponse,
   PlanName,
+  QuickPresetName,
+  QuickTestWarmingResponse,
   RunDetailResponse,
   TestRunPublic,
   Visibility,
 } from '@core/types';
+
+export function isWarming(res: unknown): res is QuickTestWarmingResponse {
+  return !!res && typeof res === 'object' && (res as { status?: unknown }).status === 'warming';
+}
 
 export { type ApiErrorShape };
 
@@ -120,10 +126,10 @@ export const api = {
   deleteToken: (id: string) => request<{ ok: boolean }>(`/api/tokens/${enc(id)}`, { method: 'DELETE' }),
 
   // Runs
-  quickTest: (url: string) =>
-    request<CreateTestResponse>('/api/quick-test', {
+  quickTest: (url: string, preset?: QuickPresetName) =>
+    request<CreateTestResponse | QuickTestWarmingResponse>('/api/quick-test', {
       method: 'POST',
-      body: JSON.stringify({ url }),
+      body: JSON.stringify(preset ? { url, preset } : { url }),
     }),
   createTest: (input: CreateTestInput) =>
     request<CreateTestResponse>('/api/tests', { method: 'POST', body: JSON.stringify(input) }),

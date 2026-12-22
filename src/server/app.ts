@@ -11,6 +11,7 @@ import type {
   CreateTestInput,
   JobProgressPayload,
   MeResponse,
+  QuickTestWarmingResponse,
   RawRunData,
   RunDetailResponse,
   Visibility,
@@ -59,8 +60,10 @@ import {
   heartbeatProbe,
   listDomains,
   listRuns,
+  presetStatus,
   quickTestRateCheck,
   recordProgress,
+  refundQuickTestHit,
   registerProbe,
   SchedulerError,
   toDomainPublic,
@@ -636,13 +639,43 @@ export function createApp(ctx: AppContext): Hono {
         );
       }
     }
-    const body = await readJson<{ url?: string }>(c, config);
+    const body = await readJson<{ url?: string; preset?: string }>(c, config);
+    const presetRaw = typeof body.preset === 'string' ? body.preset.trim().toLowerCase() : '';
+    if (presetRaw && presetRaw !== 'eu50') {
+      return errorJson(c, 400, 'INVALID_PRESET', 'Unknown preset. Supported: eu50.');
+    }
+    const preset = presetRaw === 'eu50' ? ('eu50' as const) : undefined;
     try {
+      if (preset) {
+        if (!String(body.url ?? '').trim()) return errorJson(c, 400, 'INVALID_INPUT', 'A URL is required.');
+        const status = presetStatus(ctx, preset);
+        if (!status.ready) {
+          if (ctx.fleet && ctx.fleet.region === status.region && status.available) {
+            // Fail fast on bad / blocked URLs before spending a warm-up on them.
+            await validateTarget(String(body.url), { allowPrivateTargets: config.allowPrivateTargets });
+            const prep = await ctx.fleet.prepare();
+            if (!auth.user) refundQuickTestHit(ip);
+            c.header('Retry-After', String(prep.retryAfterSeconds));
+            const warming: QuickTestWarmingResponse = {
+              status: 'warming',
+              preset,
+              fleet: prep.state,
+              retryAfterSeconds: prep.retryAfterSeconds,
+              message: prep.message,
+            };
+            return c.json(warming, 202);
+          }
+          return errorJson(c, 503, 'PRESET_UNAVAILABLE', status.reason || 'This preset is not available right now.', {
+            region: status.region,
+          });
+        }
+      }
       const result = await createRun({
         ctx,
         user: auth.user,
         input: { url: String(body.url ?? ''), profile: 'launch' },
         quick: true,
+        preset,
         clientIp: ip,
       });
       return c.json({ run: result.run }, 201);

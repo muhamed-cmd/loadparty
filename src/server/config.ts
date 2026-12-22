@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { resolve } from 'node:path';
 import { BRAND } from '../core/brand.js';
+import { fleetFromEnv, type FleetConfig } from './fleet.js';
 
 export type TrustProxyMode = 'auto' | 'cloudflare' | 'gcp-lb' | 'xff-rightmost' | 'xff-leftmost';
 
@@ -53,6 +54,10 @@ export interface Config {
   quickHoldSeconds: number;
   quickRampSeconds: number;
   quickRateLimitSeconds: number;
+  /** One-click "50 EU visitors" preset: exactly `visitors` single-page-view sessions from `region`. */
+  eu50: { region: string; visitors: number; rampSeconds: number; holdSeconds: number; label: string };
+  /** On-demand probe VM (started by the preset, stopped when idle). Undefined = no fleet. */
+  fleet?: FleetConfig;
   maxActiveTests: number;
   testDeadlineGraceMs: number;
   probeStaleMs: number;
@@ -184,10 +189,18 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     demoEgressSources,
     requireDomainVerification,
     allowAnonymousQuickTest,
-    quickVisitors: Math.max(4, Math.min(40, int(process.env.QUICK_TEST_VISITORS, 20))),
+    quickVisitors: Math.max(4, Math.min(100, int(process.env.QUICK_TEST_VISITORS, 20))),
     quickHoldSeconds: Math.max(8, Math.min(90, int(process.env.QUICK_TEST_HOLD_SECONDS, 15))),
     quickRampSeconds: Math.max(0, Math.min(30, int(process.env.QUICK_TEST_RAMP_SECONDS, 4))),
     quickRateLimitSeconds: Math.max(0, int(process.env.QUICK_TEST_RATE_LIMIT_SECONDS, 15)),
+    eu50: {
+      region: (process.env.EU50_REGION || 'eu').trim().toLowerCase() || 'eu',
+      visitors: Math.max(1, Math.min(200, int(process.env.EU50_VISITORS, 50))),
+      rampSeconds: Math.max(0, Math.min(60, int(process.env.EU50_RAMP_SECONDS, 10))),
+      holdSeconds: Math.max(5, Math.min(120, int(process.env.EU50_HOLD_SECONDS, 20))),
+      label: process.env.EU50_LABEL?.trim() || '',
+    },
+    fleet: fleetFromEnv(process.env),
     maxActiveTests: Math.max(1, int(process.env.MAX_ACTIVE_TESTS, 6)),
     testDeadlineGraceMs: Math.max(10_000, int(process.env.TEST_DEADLINE_GRACE_MS, 30_000)),
     probeStaleMs: Math.max(5_000, int(process.env.PROBE_STALE_MS, 20_000)),

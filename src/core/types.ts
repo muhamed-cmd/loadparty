@@ -43,6 +43,13 @@ export interface ResolvedProfile {
   abort: AbortPolicy;
   /** Max duration for a single browser session (navigation + dwell + interactions). */
   sessionTimeoutMs: number;
+  /**
+   * When set, each browser visitor runs at most this many sessions (e.g. 1 = exactly one page view per
+   * visitor, so a 50-visitor preset produces exactly 50 views). Unset = loop until the hold window ends.
+   */
+  maxSessionsPerVisitor?: number;
+  /** Retry a session once when its main navigation fails with a transient network/timeout error. */
+  retryTransient?: boolean;
 }
 
 export interface PlanLimits {
@@ -138,6 +145,10 @@ export interface BrowserSession {
   error?: string;
   egressIp?: string;
   egressSource?: string;
+  /** Browser persona used for this session (locale / timezone / platform). */
+  persona?: { locale: string; timezoneId: string; platform: string; viewport: string };
+  /** Number of navigation attempts (2 = the first attempt hit a transient error and was retried). */
+  attempts?: number;
   metrics: {
     ttfbMs?: number;
     fcpMs?: number;
@@ -235,6 +246,8 @@ export interface Scenario {
   requests: ScenarioRequest[];
   htmlBytes?: number;
   note?: string;
+  /** Chromium version that recorded the scenario (keeps replay UA consistent). */
+  browserVersion?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -512,8 +525,39 @@ export interface MetaResponse {
     visitors: number;
     holdSeconds: number;
     rampSeconds: number;
+    /** One-click presets (e.g. 50 EU visitors). */
+    presets?: QuickPresetPublic[];
   };
   limits: { maxVisitorsGlobal: number; maxBodyBytes: number };
+}
+
+export type QuickPresetName = 'eu50';
+
+export type FleetState = 'none' | 'unknown' | 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
+
+export interface QuickPresetPublic {
+  name: QuickPresetName;
+  label: string;
+  region: string;
+  visitors: number;
+  /** True when the button can be clicked (probe online, or an on-demand fleet can be started). */
+  available: boolean;
+  /** True when a probe in the region is online right now with enough capacity (no warm-up needed). */
+  ready: boolean;
+  /** On-demand fleet state for the region ('none' when no on-demand VM is configured). */
+  fleet: FleetState;
+  /** Typical warm-up time when the fleet is stopped. */
+  warmupSeconds: number;
+  reason?: string;
+}
+
+/** 202 response from POST /api/quick-test while an on-demand probe fleet is starting. */
+export interface QuickTestWarmingResponse {
+  status: 'warming';
+  preset: QuickPresetName;
+  fleet: FleetState;
+  retryAfterSeconds: number;
+  message: string;
 }
 
 export interface DomainPublic {

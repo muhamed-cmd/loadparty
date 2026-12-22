@@ -9,6 +9,8 @@ import type {
   JobSpec,
   MetaResponse,
   ProfileName,
+  QuickPresetName,
+  QuickPresetPublic,
   RawRunData,
   RunDetailResponse,
   RunProgress,
@@ -21,6 +23,7 @@ import type {
 import { isOwnerUser, probeSecret } from './auth.js';
 import type { Config } from './config.js';
 import type { Db, DomainRow, JobRow, ProbeRow, RunRow, UserRow } from './db.js';
+import type { GceFleet } from './fleet.js';
 import {
   buildDomainInstructions,
   previewEligible,
@@ -47,6 +50,8 @@ export interface SchedulerContext {
   db: Db;
   config: Config;
   onDemoReset?: () => void;
+  /** On-demand probe VM for a region (one-click presets wake it, idle loop stops it). */
+  fleet?: GceFleet;
 }
 
 const ACTIVE_STATUSES: RunStatus[] = ['queued', 'running', 'aggregating'];
@@ -103,9 +108,49 @@ export function toDomainPublic(row: DomainRow): DomainPublic {
 
 export function activeProbes(ctx: SchedulerContext): ProbeRow[] {
   const cutoff = Date.now() - ctx.config.probeStaleMs;
-  return ctx.db
+  const rows = ctx.db
     .prepare("SELECT * FROM probes WHERE status = 'active' AND last_seen_at >= ? ORDER BY created_at ASC")
     .all(cutoff) as unknown as ProbeRow[];
+  const fleet = ctx.fleet;
+  // A fleet VM that is shutting down must not receive new jobs even if its last heartbeat is fresh.
+  if (fleet && fleet.isDraining()) return rows.filter((p) => p.region !== fleet.region);
+  return rows;
+}
+
+function probeCapacity(p: ProbeRow): number {
+  return Math.max(1, p.max_browsers || 40);
+}
+
+/** Live status of a one-click preset (used by /api/meta and the quick-test endpoint). */
+export function presetStatus(ctx: SchedulerContext, name: QuickPresetName = 'eu50'): QuickPresetPublic {
+  const cfg = ctx.config.eu50;
+  const probes = activeProbes(ctx).filter((p) => p.region === cfg.region);
+  const capacity = probes.reduce((sum, p) => sum + probeCapacity(p), 0);
+  const ready = probes.length > 0 && capacity >= cfg.visitors;
+  const fleet = ctx.fleet && ctx.fleet.region === cfg.region ? ctx.fleet : undefined;
+  const available = ready || (!!fleet && probes.length === 0);
+  let reason: string | undefined;
+  if (!available) {
+    reason = probes.length
+      ? `The ${cfg.region.toUpperCase()} probes can run ${capacity} browsers at once; this preset needs ${cfg.visitors}.`
+      : `No ${cfg.region.toUpperCase()} probe is online.`;
+  }
+  return {
+    name,
+    label: cfg.label || `${cfg.visitors} EU visitors`,
+    region: cfg.region,
+    visitors: cfg.visitors,
+    available,
+    ready,
+    fleet: fleet ? (ready ? 'running' : fleet.state) : 'none',
+    warmupSeconds: fleet?.cfg.warmupSeconds ?? 0,
+    reason,
+  };
+}
+
+function visiblePresets(ctx: SchedulerContext, byRegion: Map<string, unknown>): QuickPresetPublic[] {
+  const eu = presetStatus(ctx, 'eu50');
+  return eu.available || eu.fleet !== 'none' || byRegion.has(eu.region) ? [eu] : [];
 }
 
 export function getMeta(ctx: SchedulerContext): MetaResponse {
@@ -156,6 +201,7 @@ export function getMeta(ctx: SchedulerContext): MetaResponse {
       visitors: ctx.config.quickVisitors,
       holdSeconds: ctx.config.quickHoldSeconds,
       rampSeconds: ctx.config.quickRampSeconds,
+      presets: visiblePresets(ctx, byRegion),
     },
     limits: { maxVisitorsGlobal: 1000, maxBodyBytes: 8 * 1024 * 1024 },
   };
@@ -325,6 +371,8 @@ export interface CreateRunOptions {
   demo?: boolean;
   /** URL-only instant test mode: ignores manual knobs and uses fast server defaults. */
   quick?: boolean;
+  /** One-click server-defined preset (implies quick): fixed region, visitor count and single page view each. */
+  preset?: QuickPresetName;
   clientIp?: string;
 }
 
@@ -335,15 +383,18 @@ export interface CreateRunResult {
 }
 
 export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult> {
-  const { ctx, user, input, demo, quick } = opts;
+  const { ctx, user, input, demo } = opts;
   const { db, config } = ctx;
   const now = Date.now();
+  const preset = opts.preset === 'eu50' ? config.eu50 : undefined;
+  if (opts.preset && !preset) throw new SchedulerError('INVALID_INPUT', 'Unknown preset.');
+  const quick = !!opts.quick || !!preset;
 
   if (!input || typeof input.url !== 'string' || !input.url.trim()) {
     throw new SchedulerError('INVALID_INPUT', 'A URL is required.');
   }
   const probes = activeProbes(ctx);
-  if (!probes.length) {
+  if (!probes.length && !preset) {
     throw new SchedulerError(
       'NO_PROBES',
       'No probes are online yet. Start the server with its embedded probe or connect a remote probe, then try again.',
@@ -351,7 +402,16 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     );
   }
 
-  const plan = user ? planByName(user.plan as 'free' | 'pro' | 'agency') : planByName('pro');
+  const basePlan = user ? planByName(user.plan as 'free' | 'pro' | 'agency') : planByName('pro');
+  // Presets are server-defined; their size is part of the preset, not a user knob.
+  const plan = preset
+    ? {
+        ...basePlan,
+        maxVisitors: Math.max(basePlan.maxVisitors, preset.visitors),
+        maxHoldSeconds: Math.max(basePlan.maxHoldSeconds, preset.holdSeconds),
+        maxRampSeconds: Math.max(basePlan.maxRampSeconds, preset.rampSeconds),
+      }
+    : basePlan;
   const profileName: ProfileName = quick ? 'launch' : ((input.profile ?? 'launch') as ProfileName);
   if (!['launch', 'scale', 'crowd'].includes(profileName)) {
     throw new SchedulerError('INVALID_INPUT', 'Unknown test profile.');
@@ -367,10 +427,13 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
       throw new SchedulerError('DEMO_BUSY', 'The demo is busy right now. Try again in a few seconds.', 429);
     }
     const regionProbes = probes;
-    const firstRegion =
-      input.regions && input.regions[0] ? String(input.regions[0]).toLowerCase() : regionProbes[0]!.region;
+    // The demo target is served by this instance (often via localhost), so prefer the embedded probe's region.
+    const homeRegion = regionProbes.some((p) => p.region === config.probeRegion)
+      ? config.probeRegion
+      : regionProbes[0]!.region;
+    const firstRegion = input.regions && input.regions[0] ? String(input.regions[0]).toLowerCase() : homeRegion;
     const selected = regionProbes.filter((p) => p.region === firstRegion);
-    if (!selected.length) selected.push(regionProbes[0]!);
+    if (!selected.length) selected.push(...regionProbes.filter((p) => p.region === homeRegion));
     const demoUrl = config.demoTargetUrl || `${config.publicUrl}/demo-site/`;
     const target = await validateTarget(demoUrl, { allowPrivateTargets: true });
     const resolved = resolveProfile(
@@ -467,10 +530,40 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
   }
   const hostname = target.hostname;
 
-  // Requested regions.
-  const availableRegions = [...new Set(probes.map((p) => p.region))].sort();
-  let requested = quick ? [] : (input.regions ?? []).map((r) => String(r).toLowerCase()).filter(Boolean);
-  if (!requested.length) requested = availableRegions.slice(0, Math.max(1, plan.maxRegions));
+  // Requested regions. The embedded (home) probe's region is preferred, then regions with more capacity.
+  const capacityByRegion = new Map<string, number>();
+  for (const p of probes) capacityByRegion.set(p.region, (capacityByRegion.get(p.region) ?? 0) + probeCapacity(p));
+  const availableRegions = [...capacityByRegion.keys()].sort((a, b) => {
+    if (a === config.probeRegion) return -1;
+    if (b === config.probeRegion) return 1;
+    return (capacityByRegion.get(b) ?? 0) - (capacityByRegion.get(a) ?? 0) || a.localeCompare(b);
+  });
+  let requested: string[];
+  if (preset) {
+    const cap = capacityByRegion.get(preset.region) ?? 0;
+    if (!cap) {
+      throw new SchedulerError(
+        'PRESET_REGION_OFFLINE',
+        `No ${preset.region.toUpperCase()} probe is online yet. ${ctx.fleet && ctx.fleet.region === preset.region ? 'It is being started — try again in a few seconds.' : 'Start an EU probe and try again.'}`,
+        503,
+        { region: preset.region },
+      );
+    }
+    if (cap < preset.visitors) {
+      throw new SchedulerError(
+        'CAPACITY',
+        `The ${preset.region.toUpperCase()} probes can run ${cap} browsers at once; this preset needs ${preset.visitors}.`,
+        503,
+        { capacity: cap, requested: preset.visitors },
+      );
+    }
+    requested = [preset.region];
+  } else if (quick) {
+    requested = availableRegions.slice(0, 1);
+  } else {
+    requested = (input.regions ?? []).map((r) => String(r).toLowerCase()).filter(Boolean);
+    if (!requested.length) requested = availableRegions.slice(0, Math.max(1, plan.maxRegions));
+  }
   requested = [...new Set(requested)];
   if (requested.length > plan.maxRegions) {
     throw new SchedulerError(
@@ -573,11 +666,21 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     if (!plan.allowCustomIpMode && ipModeInput && ipModeInput !== 'auto') {
       throw new SchedulerError('PLAN_REQUIRED', 'Custom IP modes are a Founder feature.', 403);
     }
-    const defaultVisitors = useFastDefaults
-      ? Math.max(1, Math.min(config.quickVisitors, availableCap))
-      : PROFILE_DEFAULTS[profileName].visitors;
-    const defaultHold = useFastDefaults ? config.quickHoldSeconds : PROFILE_DEFAULTS[profileName].holdSeconds;
-    const defaultRamp = useFastDefaults ? config.quickRampSeconds : PROFILE_DEFAULTS[profileName].rampSeconds;
+    const defaultVisitors = preset
+      ? preset.visitors
+      : useFastDefaults
+        ? Math.max(1, Math.min(config.quickVisitors, availableCap))
+        : PROFILE_DEFAULTS[profileName].visitors;
+    const defaultHold = preset
+      ? preset.holdSeconds
+      : useFastDefaults
+        ? config.quickHoldSeconds
+        : PROFILE_DEFAULTS[profileName].holdSeconds;
+    const defaultRamp = preset
+      ? preset.rampSeconds
+      : useFastDefaults
+        ? config.quickRampSeconds
+        : PROFILE_DEFAULTS[profileName].rampSeconds;
 
     const resolved = resolveProfile(
       profileName,
@@ -603,6 +706,8 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
             : undefined,
         ipMode: profileName === 'crowd' ? 'crowd' : ipModeInput,
         sandbox,
+        maxSessionsPerVisitor: preset ? 1 : undefined,
+        retryTransient: preset ? true : undefined,
       },
       plan,
     );
@@ -620,6 +725,7 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
       : !quick && input.visibility === 'public'
         ? 'public'
         : 'private';
+  if (preset && ctx.fleet && ctx.fleet.region === preset.region) ctx.fleet.noteActivity();
   return persistRun({
     ctx,
     user,
@@ -634,6 +740,7 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     visibility,
     regionLabels: requested,
     warnings,
+    label: preset ? preset.label || `${preset.visitors} EU visitors` : undefined,
   });
 }
 
@@ -924,6 +1031,7 @@ export function registerProbe(
     now,
     'active',
   );
+  if (ctx.fleet && ctx.fleet.region === region) ctx.fleet.noteActivity();
   return { probeId: id, secret, heartbeatSeconds: 8 };
 }
 
@@ -980,6 +1088,7 @@ export function claimJob(ctx: SchedulerContext, probe: ProbeRow): { job: JobSpec
   db.prepare(
     "UPDATE runs SET status = 'running', started_at = COALESCE(started_at, ?), deadline_at = ? WHERE id = ? AND status IN ('queued','running')",
   ).run(now, freshDeadline, run.id);
+  if (ctx.fleet && ctx.fleet.region === probe.region) ctx.fleet.noteActivity();
   return { job: spec };
 }
 
@@ -1469,6 +1578,15 @@ export function demoRateCheck(ctx: SchedulerContext, ip: string): { allowed: boo
   return { allowed: true, retryAfterSeconds: 0 };
 }
 const demoHits = new Map<string, number[]>();
+
+/** Give back the most recent quick-test slot (used when a request only polled a warming fleet). */
+export function refundQuickTestHit(ip: string): void {
+  const hits = quickHits.get(ip);
+  if (hits && hits.length) {
+    hits.pop();
+    if (!hits.length) quickHits.delete(ip);
+  }
+}
 
 export function quickTestRateCheck(ctx: SchedulerContext, ip: string): { allowed: boolean; retryAfterSeconds: number } {
   const windowMs = ctx.config.quickRateLimitSeconds * 1000;

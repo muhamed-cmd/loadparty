@@ -108,6 +108,22 @@ chown -R 1000:1000 /opt/loadparty/deploy/gcp/soak-data /opt/loadparty/deploy/gcp
 chmod 755 /opt/loadparty/deploy/gcp/soak-data /opt/loadparty/deploy/gcp/backups
 
 ENV_PATH="/opt/loadparty/deploy/gcp/.env"
+upsert_env() {
+  local key="$1" val="$2"
+  [[ -z "${val}" ]] && return 0
+  if grep -q "^${key}=" "${ENV_PATH}" 2>/dev/null; then
+    python3 -c '
+import sys
+p, k, v = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(p).read().splitlines()
+out = [f"{k}={v}" if l.startswith(k + "=") else l for l in lines]
+open(p, "w").write("\n".join(out) + "\n")
+' "${ENV_PATH}" "${key}" "${val}"
+  else
+    printf '%s=%s\n' "${key}" "${val}" >>"${ENV_PATH}"
+  fi
+}
+
 if [[ ! -f "${ENV_PATH}" ]]; then
   OWNER_EMAIL="$(meta_get lp-owner-email)"
   DEV_AUTH_CODE="$(meta_get lp-dev-auth-code)"
@@ -173,11 +189,37 @@ EOF
   chmod 600 "${ENV_PATH}"
 fi
 
+# Always sync managed non-secret settings from VM metadata without touching secrets.
+META_BIND_HOST="$(meta_get lp-bind-host)"
+if [[ -n "${META_BIND_HOST}" ]]; then
+  upsert_env BIND_HOST "${META_BIND_HOST}"
+elif ! grep -qE '^LOADPARTY_DOMAIN=.+$' "${ENV_PATH}"; then
+  upsert_env BIND_HOST "0.0.0.0"
+fi
+GCP_PROJECT_ID_META="$(curl -fsSL -m 3 -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/project/project-id 2>/dev/null || true)"
+FLEET_EU_INSTANCE="$(meta_get lp-fleet-eu-instance)"
+FLEET_EU_ZONE="$(meta_get lp-fleet-eu-zone)"
+FLEET_EU_REGION="$(meta_get lp-fleet-eu-region)"
+FLEET_PROJECT="$(meta_get lp-fleet-project)"
+FLEET_IDLE_MIN="$(meta_get lp-fleet-idle-stop-minutes)"
+FLEET_WARMUP_S="$(meta_get lp-fleet-warmup-seconds)"
+upsert_env FLEET_EU_GCE_INSTANCE "${FLEET_EU_INSTANCE:-loadparty-eu-probe}"
+upsert_env FLEET_EU_GCE_ZONE "${FLEET_EU_ZONE:-europe-west3-a}"
+upsert_env FLEET_EU_REGION "${FLEET_EU_REGION:-eu}"
+upsert_env FLEET_GCE_PROJECT "${FLEET_PROJECT:-${GCP_PROJECT_ID_META}}"
+upsert_env FLEET_IDLE_STOP_MINUTES "${FLEET_IDLE_MIN:-20}"
+upsert_env FLEET_WARMUP_SECONDS "${FLEET_WARMUP_S:-75}"
+upsert_env EU50_VISITORS "$(meta_get lp-eu50-visitors)"
+upsert_env EU50_RAMP_SECONDS "$(meta_get lp-eu50-ramp-seconds)"
+upsert_env EU50_HOLD_SECONDS "$(meta_get lp-eu50-hold-seconds)"
+upsert_env PROBE_MAX_BROWSERS "$(meta_get lp-probe-max-browsers)"
+chmod 600 "${ENV_PATH}"
+
 echo "==> Installing daily 04:15 UTC SQLite online backup cron job"
 cat >/etc/cron.d/loadparty-backup <<'CRON'
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-15 4 * * * root cd /opt/loadparty && docker compose -f deploy/gcp/docker-compose.gcp.yml run --rm backup >> /var/log/loadparty-backup.log 2>&1
+15 4 * * * root cd /opt/loadparty && docker compose --env-file deploy/gcp/.env -f deploy/gcp/docker-compose.gcp.yml run --rm backup >> /var/log/loadparty-backup.log 2>&1
 CRON
 chmod 644 /etc/cron.d/loadparty-backup
 
@@ -186,11 +228,14 @@ cd /opt/loadparty
 DOCKER_BUILDKIT=1 docker build --network=host -t loadparty/loadparty:local .
 
 echo "==> Starting LoadParty GCE 24/7 soak stack"
-COMPOSE_ARGS=(-f deploy/gcp/docker-compose.gcp.yml)
+COMPOSE_ARGS=(--env-file "${ENV_PATH}" -f deploy/gcp/docker-compose.gcp.yml)
 if grep -qE '^LOADPARTY_DOMAIN=.+$' "${ENV_PATH}"; then
   COMPOSE_ARGS+=(--profile https)
 fi
-docker compose "${COMPOSE_ARGS[@]}" up -d --no-build
+docker compose "${COMPOSE_ARGS[@]}" up -d --no-build --force-recreate
+
+echo "==> Listening sockets on :4310"
+ss -ltnp | grep ':4310' || true
 
 echo "==> Verifying live LoadParty API health, single-owner auth gates, first soak run & backup"
 for i in $(seq 1 40); do
@@ -214,9 +259,17 @@ for i in $(seq 1 30); do
   sleep 3
 done
 SOAK_OUT="$(jq -c '{status, mode, totals, health}' /opt/loadparty/deploy/gcp/soak-data/soak-summary.json 2>/dev/null || echo 'pending')"
-docker compose -f deploy/gcp/docker-compose.gcp.yml run --rm backup || true
+docker compose "${COMPOSE_ARGS[@]}" run --rm backup || true
 BACKUP_OUT="$(tail -n 1 /opt/loadparty/deploy/gcp/backups/backups.jsonl 2>/dev/null || echo 'none')"
 
 echo "[LOADPARTY_LIVE_VERIFIED] health=${HEALTH_OUT} meta=${META_OUT} anonDemo=${ANON_DEMO_STATUS} nonOwner=${BAD_CODE_STATUS} soak=${SOAK_OUT} backup=${BACKUP_OUT}"
+
+VERIFY_EU50_URL="$(meta_get lp-verify-eu50-url)"
+if [[ -n "${VERIFY_EU50_URL}" ]]; then
+  echo "==> Running on-demand EU-50 live verification against ${VERIFY_EU50_URL}"
+  bash /opt/loadparty/deploy/gcp/verify-eu50.sh "${VERIFY_EU50_URL}" || true
+fi
+
 echo "==> [$(date -u +%FT%TZ)] LoadParty GCE bootstrap complete"
-docker compose -f deploy/gcp/docker-compose.gcp.yml ps
+docker compose "${COMPOSE_ARGS[@]}" ps
+

@@ -138,4 +138,47 @@ describe('probe engine', () => {
     expect(raw.visitorsAssigned).toBe(8);
     expect(raw.protocolVisitorsAssigned).toBe(6);
   }, 120_000);
+
+  it('exact-count EU mode: one real Chrome page view per visitor with consistent EU personas', async () => {
+    const before = fx().seen.length;
+    const profile = baseProfile({
+      visitors: 6,
+      browserVisitors: 6,
+      coldCohort: 6,
+      rampSeconds: 2,
+      holdSeconds: 6,
+      mobileShare: 0.34,
+      maxSessionsPerVisitor: 1,
+      retryTransient: true,
+    });
+    const job = makeJob({ profile, targetUrl: fx().ipv4Url, echoUrl: fx().echoUrl, region: 'eu' });
+    const raw = await runJob(job, {});
+
+    // Exactly one session per visitor, all successful.
+    expect(raw.browserSessions.length).toBe(6);
+    expect(raw.browserSessions.every((s) => s.ok && s.status === 200)).toBe(true);
+    expect(new Set(raw.browserSessions.map((s) => s.visitorIndex)).size).toBe(6);
+    for (const s of raw.browserSessions) {
+      expect(s.persona).toBeTruthy();
+      expect(s.persona!.timezoneId).toMatch(/^Europe\//);
+    }
+
+    // What the target server actually saw: 6 top-level document loads that look like regular Chrome.
+    const docs = fx()
+      .seen.slice(before)
+      .filter((r) => r.path === '/' && r.headers['sec-fetch-dest'] === 'document');
+    expect(docs.length).toBe(6);
+    for (const d of docs) {
+      const ua = String(d.headers['user-agent'] ?? '');
+      const ch = String(d.headers['sec-ch-ua'] ?? '');
+      expect(ua).toMatch(/Chrome\/\d+\.0\.0\.0/);
+      expect(ua).not.toMatch(/Headless/i);
+      expect(ch).toContain('"Google Chrome"');
+      expect(ch).not.toMatch(/Headless/i);
+      const al = String(d.headers['accept-language'] ?? '');
+      expect(al).toMatch(/^[a-z]{2}-[A-Z]{2}/);
+      expect(al).toMatch(/;q=0\.9/);
+      expect(d.headers['x-loadparty-run']).toBeUndefined();
+    }
+  }, 120_000);
 });

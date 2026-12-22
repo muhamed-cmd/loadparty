@@ -149,7 +149,23 @@ node infra/gcp-crowd.mjs down --yes
 
 ---
 
-## 6. Clean Teardown After the 1-Week Test
+## 6. On-Demand EU Probe VM (One-Click "50 EU Visitors")
+
+For one-click 50-browser EU tests without keeping an 8-vCPU EU VM billed 24/7:
+
+- **VM:** `loadparty-eu-probe` (`e2-standard-8`, `europe-west3-a` Frankfurt, 40 GB `pd-balanced`, `max-browsers=60`).
+- **Auto-start & auto-stop:** Clicking **50 EU visitors** in the UI calls `POST /api/quick-test` with `{ url, preset: "eu50" }`. If the EU VM is stopped, the control plane starts it via the Compute Engine API (returning `202` warming status until the probe registers over the internal VPC IP), runs 50 real Chrome sessions with EU personas, and stops the VM automatically after `FLEET_IDLE_STOP_MINUTES` (default 20 min) of inactivity.
+- **Least-privilege IAM:** `loadparty-vm-sa` receives `roles/compute.instanceAdmin.v1` scoped **only** to `loadparty-eu-probe`, and `loadparty-soak-vm` carries the `compute` access scope.
+
+```bash
+PROJECT_ID=YOUR_GCP_PROJECT_ID \
+PROBE_JOIN_TOKEN=your-probe-join-token \
+  bash deploy/gcp/provision-eu-probe.sh
+```
+
+---
+
+## 7. Clean Teardown After the 1-Week Test
 
 Stop billing immediately once you have downloaded `soak-week-report.md` and any backups:
 
@@ -160,3 +176,4 @@ bash deploy/gcp/provision-gce.sh down \
   --instance loadparty-soak-vm \
   --yes
 ```
+
