@@ -547,15 +547,28 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
         await installBrowserSafetyGuard(context, mainFrame, target.host, hostSafetyCache, !!job.allowCrossSiteRedirects);
       }
 
+      const isFirstPartyUrl = (rawUrl: string): boolean => {
+        try {
+          return isSameSiteHost(target.host, new URL(rawUrl).hostname);
+        } catch {
+          return false;
+        }
+      };
       const collector = new SessionCollector(target.host, mainFrame);
       page.on('request', (r) => collector.onRequest(r));
       page.on('response', (r) => {
         collector.onResponse(r);
-        state.recordRequest(r.status() >= 400);
+        // Only count first-party 5xx/429 toward auto-abort so 404 favicons or third-party pixels never abort a run.
+        const firstParty = isFirstPartyUrl(r.url());
+        const isOriginFault = firstParty && (r.status() >= 500 || r.status() === 429);
+        state.recordRequest(isOriginFault);
       });
       page.on('requestfailed', (r) => {
         collector.onRequestFailed(r);
-        state.recordRequest(true);
+        const errText = r.failure()?.errorText ?? '';
+        // Ignore normal browser cancellations (e.g. context close / navigation) and third-party failures.
+        const isOriginFault = isFirstPartyUrl(r.url()) && !/ERR_ABORTED/i.test(errText);
+        state.recordRequest(isOriginFault);
       });
       page.on('pageerror', (e) => collector.onPageError(e));
       page.on('console', (m) => {

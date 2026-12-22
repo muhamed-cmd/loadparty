@@ -10,10 +10,9 @@
 name: loadparty-gcp
 
 x-logging: &logging
-  driver: json-file
+  driver: gcplogs
   options:
-    max-size: "10m"
-    max-file: "4"
+    gcp-log-cmd: "true"
 
 x-image: &image
   build:

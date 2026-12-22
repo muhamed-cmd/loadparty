@@ -712,6 +712,9 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
       plan,
     );
     profile = resolved.profile;
+    if (preset) {
+      profile = { ...profile, abort: { errorRate: 0.5, p95TtfbMs: 25_000, windowSeconds: 15 } };
+    }
     warnings = resolved.warnings;
   } catch (err) {
     if (err instanceof ProfileError) throw new SchedulerError('PLAN_REQUIRED', err.message, 403);
@@ -1011,6 +1014,9 @@ export function registerProbe(
     ? input.egressSources.filter((s) => typeof s === 'string' && s.trim()).slice(0, 256)
     : [];
   const now = Date.now();
+  const oldProbes = db
+    .prepare("SELECT id FROM probes WHERE name = ? AND region = ? AND status = 'active'")
+    .all(name, region) as unknown as { id: string }[];
   db.prepare("UPDATE probes SET status = 'offline' WHERE name = ? AND region = ? AND status = 'active'").run(
     name,
     region,
@@ -1031,6 +1037,9 @@ export function registerProbe(
     now,
     'active',
   );
+  for (const old of oldProbes) {
+    db.prepare("UPDATE jobs SET probe_id = ? WHERE probe_id = ? AND status = 'queued'").run(id, old.id);
+  }
   if (ctx.fleet && ctx.fleet.region === region) ctx.fleet.noteActivity();
   return { probeId: id, secret, heartbeatSeconds: 8 };
 }

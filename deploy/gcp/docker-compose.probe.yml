@@ -41,11 +41,12 @@ services:
         soft: 65535
         hard: 65535
     stop_grace_period: 30s
-    restart: unless-stopped
+    # Never auto-start a stale container on VM boot before probe-startup.sh finishes syncing;
+    # otherwise the old container can claim a job and get killed mid-run by --force-recreate.
+    restart: "no"
     healthcheck:
       disable: true
     logging:
-      driver: json-file
+      driver: gcplogs
       options:
-        max-size: "10m"
-        max-file: "4"
+        gcp-log-cmd: "true"

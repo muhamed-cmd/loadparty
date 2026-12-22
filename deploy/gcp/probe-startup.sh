@@ -150,12 +150,14 @@ chmod 644 /etc/cron.d/loadparty-idle-guard
 echo "==> Starting probe container (server ${CONTROL_URL:-http://10.142.0.2:4310}, region ${PROBE_REGION:-eu})"
 docker compose -f deploy/gcp/docker-compose.probe.yml --env-file "${ENV_PROBE}" up -d --no-build --force-recreate
 
+REG_OK="false"
 for i in $(seq 1 30); do
-  if docker logs loadparty-probe-probe-1 2>&1 | grep -qiE 'probe online|waiting for jobs'; then
+  if curl -fsS -m 3 "${CONTROL_URL:-http://10.142.0.2:4310}/api/meta" | jq -e --arg r "${PROBE_REGION:-eu}" '.regions[]? | select(.region == $r and .probes >= 1)' >/dev/null 2>&1; then
+    REG_OK="true"
     break
   fi
   sleep 2
 done
-echo "[LOADPARTY_PROBE_READY] sha=${HEAD_SHA} region=${PROBE_REGION:-eu} maxBrowsers=${MAX_BROWSERS:-60} egress=${EXTERNAL_IP:-unknown}"
-docker logs --tail 5 loadparty-probe-probe-1 2>&1 || true
+RUNNING="$(docker inspect --format '{{.State.Running}}' loadparty-probe-probe-1 2>/dev/null || echo false)"
+echo "[LOADPARTY_PROBE_READY] sha=${HEAD_SHA} region=${PROBE_REGION:-eu} maxBrowsers=${MAX_BROWSERS:-60} egress=${EXTERNAL_IP:-unknown} running=${RUNNING} registered=${REG_OK}"
 echo "==> [$(date -u +%FT%TZ)] EU probe boot complete"
