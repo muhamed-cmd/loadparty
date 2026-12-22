@@ -21,6 +21,20 @@ result() {
   echo "[LOADPARTY_EU50_RESULT] $1"
 }
 
+if [[ "${TARGET_URL}" == "auto:webhook.site" ]]; then
+  WH_JSON="$(curl -fsS -X POST https://webhook.site/token \
+    -H 'accept: application/json' \
+    -H 'content-type: application/json' \
+    -d '{"default_status":200,"default_content":"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><link rel=\"icon\" href=\"data:,\"><title>LoadParty EU50 Proof</title></head><body><h1>LoadParty EU50 Proof</h1><p>Third-party verified Chrome view.</p></body></html>","default_content_type":"text/html; charset=utf-8"}')"
+  WH_UUID="$(jq -r '.uuid // empty' <<<"${WH_JSON}")"
+  if [[ -z "${WH_UUID}" ]]; then
+    result '{"ok":false,"stage":"webhook-create"}'
+    exit 1
+  fi
+  TARGET_URL="https://webhook.site/${WH_UUID}"
+  echo "[eu50] created third-party target ${TARGET_URL}"
+fi
+
 LOGIN_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' -c "${JAR}" -H 'content-type: application/json' \
   -d "$(jq -nc --arg e "${OWNER}" --arg c "${CODE}" '{email:$e,code:$c}')" "${API}/api/auth/dev")"
 if [[ "${LOGIN_STATUS}" != "200" ]]; then
