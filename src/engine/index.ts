@@ -33,6 +33,7 @@ export interface RunHooks {
     errorRate: number;
     sessions: number;
     requests: number;
+    screenshots?: { desktop?: string; mobile?: string };
   }) => void | Promise<void>;
   shouldAbort?: () => boolean | Promise<boolean>;
   log?: (msg: string) => void;

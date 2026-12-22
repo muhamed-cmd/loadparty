@@ -15,13 +15,14 @@ import { RunState } from './state.js';
 import { endpointPath, hostOf, isBlockedHostname, isPrivateAddress, normalizeIp } from './support.js';
 
 export const DESKTOP_UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 LoadPartyBot/1.0';
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 export const MOBILE_UA =
-  'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 LoadPartyBot/1.0';
+  'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
 
 export const CHROMIUM_ARGS = [
   '--disable-dev-shm-usage',
   '--disable-gpu',
+  '--disable-blink-features=AutomationControlled',
   '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
 ];
 
@@ -37,6 +38,9 @@ const INIT_SCRIPT = `(() => {
   const win = window;
   if (win.__loadpartyInit) return;
   win.__loadpartyInit = true;
+  try {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true });
+  } catch (e) {}
   const state = { fcp: null, lcp: null, lcpElement: null, cls: 0, longTasks: 0, tbt: 0, ttfbMs: null, domContentLoadedMs: null, loadMs: null };
   function readNavigationTiming() {
     try {
@@ -255,6 +259,7 @@ export async function installBrowserSafetyGuard(
   mainFrame: Frame,
   targetHost: string,
   hostCache: Map<string, Promise<boolean>>,
+  allowCrossSiteRedirects = false,
 ): Promise<void> {
   await context.route('**/*', async (route) => {
     const req = route.request();
@@ -280,7 +285,7 @@ export async function installBrowserSafetyGuard(
     } catch {
       isMainNav = false;
     }
-    if (isMainNav && !isSameSiteHost(targetHost, parsed.hostname)) {
+    if (!allowCrossSiteRedirects && isMainNav && !isSameSiteHost(targetHost, parsed.hostname)) {
       await route.abort('accessdenied').catch(() => undefined);
       return;
     }
@@ -471,8 +476,9 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
         deviceScaleFactor: device === 'mobile' ? 2 : 1,
         isMobile: device === 'mobile',
         hasTouch: device === 'mobile',
+        locale: 'en-US',
+        timezoneId: 'America/New_York',
         userAgent: device === 'mobile' ? MOBILE_UA : DESKTOP_UA,
-        extraHTTPHeaders: { 'x-loadparty-run': job.runId, 'x-loadparty-bot': '1' },
       };
       if (entry.kind === 'bind' && entry.proxyServer) contextOptions.proxy = { server: entry.proxyServer };
       else if (entry.kind === 'proxy' && entry.proxyUrl) {
@@ -485,7 +491,7 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
       const mainFrame = page.mainFrame();
 
       if (!job.allowPrivateTargets) {
-        await installBrowserSafetyGuard(context, mainFrame, target.host, hostSafetyCache);
+        await installBrowserSafetyGuard(context, mainFrame, target.host, hostSafetyCache, !!job.allowCrossSiteRedirects);
       }
 
       const collector = new SessionCollector(target.host, mainFrame);
@@ -544,6 +550,32 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
         }
       }
 
+      // Capture above-the-fold viewport screenshot immediately after settle (before scrolling)
+      // and publish it to RunState so the live UI shows real visitor views right away.
+      if (!fatal && !state.aborted) {
+        if (device === 'desktop' && !screenshotFlags.desktop) {
+          screenshotFlags.desktop = true;
+          try {
+            const buf = await page.screenshot({ type: 'jpeg', quality: 60 });
+            const dataUrl = `data:image/jpeg;base64,${buf.toString('base64')}`;
+            screenshots.desktop = dataUrl;
+            state.setScreenshot('desktop', dataUrl);
+          } catch {
+            screenshotFlags.desktop = false;
+          }
+        } else if (device === 'mobile' && !screenshotFlags.mobile) {
+          screenshotFlags.mobile = true;
+          try {
+            const buf = await page.screenshot({ type: 'jpeg', quality: 60 });
+            const dataUrl = `data:image/jpeg;base64,${buf.toString('base64')}`;
+            screenshots.mobile = dataUrl;
+            state.setScreenshot('mobile', dataUrl);
+          } catch {
+            screenshotFlags.mobile = false;
+          }
+        }
+      }
+
       if (!fatal && !state.aborted) {
         try {
           await scroll(page, state);
@@ -554,26 +586,6 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
           if (dwellMs > 0) await state.sleep(dwellMs);
         } catch {
           /* interactions best-effort */
-        }
-      }
-
-      if (!fatal && !state.aborted) {
-        if (device === 'desktop' && !screenshotFlags.desktop) {
-          screenshotFlags.desktop = true;
-          try {
-            const buf = await page.screenshot({ type: 'jpeg', quality: 55 });
-            screenshots.desktop = `data:image/jpeg;base64,${buf.toString('base64')}`;
-          } catch {
-            screenshotFlags.desktop = false;
-          }
-        } else if (device === 'mobile' && !screenshotFlags.mobile) {
-          screenshotFlags.mobile = true;
-          try {
-            const buf = await page.screenshot({ type: 'jpeg', quality: 55 });
-            screenshots.mobile = `data:image/jpeg;base64,${buf.toString('base64')}`;
-          } catch {
-            screenshotFlags.mobile = false;
-          }
         }
       }
 

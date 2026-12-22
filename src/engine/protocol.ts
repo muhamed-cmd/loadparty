@@ -34,8 +34,6 @@ const RECORD_HEADERS = [
   'content-type',
   'cache-control',
   'upgrade-insecure-requests',
-  'x-loadparty-run',
-  'x-loadparty-bot',
 ];
 
 const HTML_HEADERS: Record<string, string> = {
@@ -89,12 +87,14 @@ export async function recordScenario(
   const context = await browser.newContext({
     acceptDownloads: false,
     viewport: { width: 1366, height: 768 },
+    locale: 'en-US',
+    timezoneId: 'America/New_York',
     userAgent: DESKTOP_UA,
   });
   try {
     const page = await context.newPage();
     if (!allowPrivate) {
-      await installBrowserSafetyGuard(context, page.mainFrame(), target.host, new Map());
+      await installBrowserSafetyGuard(context, page.mainFrame(), target.host, new Map(), !!job.allowCrossSiteRedirects);
     }
     const requests: ScenarioRequest[] = [];
     let start = 0;
@@ -220,7 +220,7 @@ export async function runProtocolLoop(opts: ProtocolLoopOptions): Promise<Protoc
   const protocolVUs = Math.max(0, job.protocolVisitors);
   if (!protocolVUs || !scenario) return summary;
 
-  const runHeaders: Record<string, string> = { 'x-loadparty-run': job.runId, 'x-loadparty-bot': '1' };
+  const runHeaders: Record<string, string> = {};
   const subresources = scenario.requests.filter((r) => {
     if (!isReplayableRequestUrl(r.url, allowPrivateTargets)) return false;
     try {

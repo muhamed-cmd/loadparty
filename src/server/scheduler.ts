@@ -451,14 +451,14 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     throw new SchedulerError('BUSY', 'The test queue is full right now. Try again in a minute.', 503);
   }
 
-  // Validate target & redirect chain (when private targets are disallowed, block redirect-to-private or cross-site amplification).
+  // Validate target & redirect chain (always block private/loopback/metadata IPs on every hop).
   let target;
   try {
     target = await validateTarget(input.url, { allowPrivateTargets: config.allowPrivateTargets });
     if (!config.allowPrivateTargets) {
       await validateRedirectChain(target.url, {
         allowPrivateTargets: false,
-        sameSiteHost: target.hostname,
+        sameSiteHost: config.requireDomainVerification ? target.hostname : undefined,
       });
     }
   } catch (err) {
@@ -739,6 +739,7 @@ function persistRun(args: PersistArgs): CreateRunResult {
       echoUrl: config.echoUrl || `${config.publicUrl}/api/ip`,
       egressSources: isDemo && config.demoEgressSources.length ? config.demoEgressSources : undefined,
       allowPrivateTargets: config.allowPrivateTargets || isDemo,
+      allowCrossSiteRedirects: !config.requireDomainVerification,
       deadlineAt: deadline,
       abortPolicy: profile.abort,
     };
@@ -903,6 +904,10 @@ export function registerProbe(
     ? input.egressSources.filter((s) => typeof s === 'string' && s.trim()).slice(0, 256)
     : [];
   const now = Date.now();
+  db.prepare("UPDATE probes SET status = 'offline' WHERE name = ? AND region = ? AND status = 'active'").run(
+    name,
+    region,
+  );
   db.prepare(
     'INSERT INTO probes(id, name, region, ipv4, ipv6_prefix, egress_sources_json, max_browsers, version, secret_hash, last_seen_at, created_at, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
   ).run(
@@ -978,6 +983,22 @@ export function claimJob(ctx: SchedulerContext, probe: ProbeRow): { job: JobSpec
   return { job: spec };
 }
 
+function sanitizeLiveScreenshots(
+  incoming?: { desktop?: string; mobile?: string },
+  existing?: { desktop?: string; mobile?: string },
+): { desktop?: string; mobile?: string } | undefined {
+  const out: { desktop?: string; mobile?: string } = {};
+  const desktop = incoming?.desktop ?? existing?.desktop;
+  const mobile = incoming?.mobile ?? existing?.mobile;
+  if (typeof desktop === 'string' && desktop.startsWith('data:image/') && desktop.length <= 1_500_000) {
+    out.desktop = desktop;
+  }
+  if (typeof mobile === 'string' && mobile.startsWith('data:image/') && mobile.length <= 1_500_000) {
+    out.mobile = mobile;
+  }
+  return out.desktop || out.mobile ? out : undefined;
+}
+
 function aggregateRunProgress(jobs: JobRow[], now: number): RunProgress {
   let maxT = 0;
   let totalActive = 0;
@@ -987,6 +1008,7 @@ function aggregateRunProgress(jobs: JobRow[], now: number): RunProgress {
   let totalRequests = 0;
   let weightedErrors = 0;
   let weightSum = 0;
+  let screenshots: { desktop?: string; mobile?: string } | undefined;
 
   for (const j of jobs) {
     if (!j.progress_json) continue;
@@ -1010,6 +1032,9 @@ function aggregateRunProgress(jobs: JobRow[], now: number): RunProgress {
     const weight = Math.max(1, p.requests || p.active || 1);
     weightedErrors += (p.errorRate || 0) * weight;
     weightSum += weight;
+    if (p.screenshots) {
+      screenshots = sanitizeLiveScreenshots(p.screenshots, screenshots);
+    }
   }
 
   return {
@@ -1021,6 +1046,7 @@ function aggregateRunProgress(jobs: JobRow[], now: number): RunProgress {
     sessions: totalSessions,
     requests: totalRequests,
     updatedAt: now,
+    ...(screenshots ? { screenshots } : {}),
   };
 }
 
@@ -1038,6 +1064,16 @@ export function recordProgress(
   if (!job) throw new SchedulerError('NOT_FOUND', 'Job not found.', 404);
   const run = db.prepare('SELECT * FROM runs WHERE id = ?').get(job.run_id) as unknown as RunRow | undefined;
   if (!run) throw new SchedulerError('NOT_FOUND', 'Run not found.', 404);
+
+  let prevJobShots: { desktop?: string; mobile?: string } | undefined;
+  if (job.progress_json) {
+    try {
+      prevJobShots = (JSON.parse(job.progress_json) as RunProgress).screenshots;
+    } catch {
+      prevJobShots = undefined;
+    }
+  }
+  const mergedJobShots = sanitizeLiveScreenshots(payload.screenshots, prevJobShots);
   const jobProgress: RunProgress = {
     t: Number(payload.t) || 0,
     active: Math.max(0, Math.round(Number(payload.active) || 0)),
@@ -1047,6 +1083,7 @@ export function recordProgress(
     sessions: Math.max(0, Math.round(Number(payload.sessions) || 0)),
     requests: Math.max(0, Math.round(Number(payload.requests) || 0)),
     updatedAt: now,
+    ...(mergedJobShots ? { screenshots: mergedJobShots } : {}),
   };
   db.prepare(
     'UPDATE jobs SET progress_json = ?, started_at = COALESCE(started_at, ?), lease_expires_at = ? WHERE id = ?',
@@ -1062,7 +1099,8 @@ export function recordProgress(
   } catch {
     history = [];
   }
-  history.push(progress);
+  const { screenshots: _omitShots, ...historyPoint } = progress;
+  history.push(historyPoint);
   if (history.length > 300) history = history.slice(-300);
   db.prepare(
     'UPDATE runs SET progress_json = ?, progress_history_json = ?, status = CASE WHEN status = ? THEN ? ELSE status END, started_at = COALESCE(started_at, ?) WHERE id = ?',

@@ -18,6 +18,7 @@ export interface ProgressSample {
   errorRate: number;
   sessions: number;
   requests: number;
+  screenshots?: { desktop?: string; mobile?: string };
 }
 
 interface WindowEvent {
@@ -39,6 +40,8 @@ export class RunState {
   aborted = false;
   abortReason = '';
   buckets: TimeBucket[] = [];
+  liveScreenshots: { desktop?: string; mobile?: string } = {};
+  private pendingScreenshots: { desktop?: string; mobile?: string } | null = null;
 
   /** Live browser contexts, closed on abort to unblock in-flight sessions. */
   readonly activeContexts = new Set<BrowserContext>();
@@ -57,6 +60,12 @@ export class RunState {
     this.t0 = t0;
     this.deadlineAt = deadlineAt;
     this.lastSampleAt = Date.now();
+  }
+
+  setScreenshot(device: 'desktop' | 'mobile', dataUrl: string): void {
+    this.liveScreenshots[device] = dataUrl;
+    if (!this.pendingScreenshots) this.pendingScreenshots = {};
+    this.pendingScreenshots[device] = dataUrl;
   }
 
   beginSession(): void {
@@ -123,6 +132,8 @@ export class RunState {
       const recentCount = this.windowReq.filter((e) => now - e.ts <= recentWinMs).length;
       rps = recentCount / (recentWinMs / 1000);
     }
+    const shots = this.pendingScreenshots;
+    this.pendingScreenshots = null;
     return {
       t,
       active: this.active,
@@ -131,6 +142,7 @@ export class RunState {
       errorRate: reqs.length ? errs / reqs.length : 0,
       sessions: this.browserSessions,
       requests: this.totalRequests,
+      ...(shots ? { screenshots: shots } : {}),
     };
   }
 

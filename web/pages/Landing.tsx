@@ -527,7 +527,7 @@ function FaqSection() {
   const faqs = [
     {
       q: 'Is this a DDoS tool?',
-      a: 'No. Runs are strictly capped, limited to one active check per host, rate-limited, SSRF-guarded, identified via LoadPartyBot headers, and automatically aborted immediately if a site starts throwing errors or timing out. Only test sites you own or are authorized to test.',
+      a: 'No. Runs are strictly capped, limited to one active check per host, rate-limited, SSRF-guarded, and automatically aborted immediately if a site starts throwing errors or timing out. Only test sites you own or are authorized to test.',
     },
     {
       q: 'Does "40 unique IPs" mean 40 real people?',

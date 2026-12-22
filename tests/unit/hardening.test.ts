@@ -6,6 +6,7 @@ import { evaluateBudgets } from '../../src/cli/index.js';
 import { planByName, resolveProfile } from '../../src/core/profiles.js';
 import { buildReport } from '../../src/core/report.js';
 import type { RawRunData } from '../../src/core/types.js';
+import { CHROMIUM_ARGS, DESKTOP_UA, MOBILE_UA } from '../../src/engine/browser.js';
 import { renderReportHTML } from '../../src/report/index.js';
 import { startServer, type RunningServer } from '../../src/server/index.js';
 import { watchdog } from '../../src/server/scheduler.js';
@@ -311,13 +312,16 @@ describe('control-plane security, multi-probe progress & lease watchdog', () => 
     const jobUs = await claim(pUs);
     const jobEu = await claim(pEu);
 
-    // Send progress from both probes and verify active/sessions/requests/rps are summed, not overwritten!
+    // Send progress from both probes (including a live viewport screenshot) and verify active/sessions/requests/rps are summed
+    // and live screenshots are surfaced in progress while stripped from progressHistory.
+    const fakeShot = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
     const sendProg = async (
       p: { probeId: string; secret: string },
       job: { jobId: string },
       active: number,
       sessions: number,
       rps: number,
+      screenshots?: { desktop?: string; mobile?: string },
     ) => {
       const r = await fetch(`${srv.url}/api/probes/jobs/${job.jobId}/progress`, {
         method: 'POST',
@@ -334,19 +338,50 @@ describe('control-plane security, multi-probe progress & lease watchdog', () => 
           errorRate: 0,
           sessions,
           requests: 20,
+          ...(screenshots ? { screenshots } : {}),
         }),
       });
       expect(r.status).toBe(200);
     };
-    await sendProg(pUs, jobUs, 4, 2, 6);
+    await sendProg(pUs, jobUs, 4, 2, 6, { desktop: fakeShot });
     await sendProg(pEu, jobEu, 3, 5, 8);
 
     const runDetail = await fetch(`${srv.url}/api/runs/${runId}`, { headers: { cookie } });
-    const detailJson = (await runDetail.json()) as { run: { progress: { active: number; sessions: number; requests: number; rps: number } } };
+    const detailJson = (await runDetail.json()) as {
+      run: {
+        progress: {
+          active: number;
+          sessions: number;
+          requests: number;
+          rps: number;
+          screenshots?: { desktop?: string; mobile?: string };
+        };
+      };
+      progressHistory: Array<{ screenshots?: unknown }>;
+    };
     expect(detailJson.run.progress.active).toBe(7);
     expect(detailJson.run.progress.sessions).toBe(7);
     expect(detailJson.run.progress.requests).toBe(40);
     expect(detailJson.run.progress.rps).toBe(14);
+    expect(detailJson.run.progress.screenshots?.desktop).toBe(fakeShot);
+    expect(detailJson.progressHistory.every((pt) => pt.screenshots === undefined)).toBe(true);
+
+    // Re-registering a probe with the same name & region deactivates the stale row instead of creating ghost probes
+    const dupReg = await fetch(`${srv.url}/api/probes/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-probe-join-token': 'hardening-join-token-123456' },
+      body: JSON.stringify({ name: 'p-us', region: 'us', maxBrowsers: 10 }),
+    });
+    expect(dupReg.status).toBe(201);
+    const activeUsCount = srv.db
+      .prepare("SELECT COUNT(*) AS c FROM probes WHERE name = 'p-us' AND region = 'us' AND status = 'active'")
+      .get() as { c: number };
+    expect(activeUsCount.c).toBe(1);
+
+    // Real Chromium visitor UAs must not carry bot tokens and must disable AutomationControlled
+    expect(DESKTOP_UA).not.toMatch(/bot|loadparty/i);
+    expect(MOBILE_UA).not.toMatch(/bot|loadparty/i);
+    expect(CHROMIUM_ARGS).toContain('--disable-blink-features=AutomationControlled');
 
     // Simulate expired lease (integer epoch ms) on running jobs and verify watchdog fails the stuck run
     srv.db.prepare('UPDATE jobs SET lease_expires_at = ? WHERE run_id = ?').run(Date.now() - 120_000, runId);

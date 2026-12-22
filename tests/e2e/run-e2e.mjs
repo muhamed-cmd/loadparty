@@ -120,6 +120,19 @@ try {
   const demoRunId = page.url().split('/app/runs/')[1].split(/[?#]/)[0];
   check('URL drop navigates directly to live run', !!demoRunId, demoRunId);
   await page.getByRole('link', { name: /view full report/i }).first().waitFor({ timeout: 90_000 });
+  const liveShotInfo = await page.evaluate(() => {
+    const imgs = [...document.querySelectorAll('.run-live-shot-img')];
+    return imgs.map((img) => ({
+      srcOk: (img.getAttribute('src') || '').startsWith('data:image/jpeg;base64,'),
+      w: img.naturalWidth,
+      h: img.naturalHeight,
+    }));
+  });
+  check(
+    'live run page displays real captured visitor viewport screenshots',
+    liveShotInfo.length >= 1 && liveShotInfo.every((i) => i.srcOk && i.w > 100 && i.h > 100),
+    `${liveShotInfo.length} live view(s)`,
+  );
   await page.screenshot({ path: join(artifacts, 'live-run.png') });
   await page.getByRole('link', { name: /view full report/i }).first().click();
   await page.waitForURL(/\/r\//, { timeout: 20_000 });

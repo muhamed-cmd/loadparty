@@ -76,6 +76,11 @@ export default function LiveRun({ id }: { id: string }) {
   const history = data?.progressHistory ?? [];
   const done = !!run && !ACTIVE.includes(run.status);
   const reportHref = run?.reportUrl ?? null;
+  const liveShots = {
+    desktop: progress?.screenshots?.desktop ?? data?.report?.screenshots?.desktop,
+    mobile: progress?.screenshots?.mobile ?? data?.report?.screenshots?.mobile,
+  };
+  const hasLiveShots = !!(liveShots.desktop || liveShots.mobile);
 
   const peakActive = useMemo(() => {
     let peak = progress?.active ?? 0;
@@ -268,6 +273,53 @@ export default function LiveRun({ id }: { id: string }) {
               </div>
             ) : null}
           </Card>
+
+          <Card className="panel-card run-live-views-card">
+            <div className="card-head">
+              <div className="card-head-copy">
+                <p className="section-kicker">What visitors see</p>
+                <h2 className="card-title">Live visitor views</h2>
+                <p className="card-sub">
+                  {hasLiveShots
+                    ? `Real Chromium captures from ${run.host} (${liveShots.desktop && liveShots.mobile ? 'desktop & mobile' : liveShots.desktop ? 'desktop' : 'mobile'}).`
+                    : done
+                      ? 'No viewport screenshots were captured for this run.'
+                      : 'Capturing real desktop & mobile Chromium views as visitors load the page…'}
+                </p>
+              </div>
+            </div>
+            {hasLiveShots ? (
+              <div className="run-live-shots">
+                {liveShots.desktop ? (
+                  <div className="run-live-shot">
+                    <div className="run-live-shot-bar">
+                      <span className="run-live-dot" />
+                      <span className="run-live-dot" />
+                      <span className="run-live-dot" />
+                      <span className="run-live-shot-url">{run.host} · desktop (1366×768)</span>
+                    </div>
+                    <img src={liveShots.desktop} alt={`Live desktop view of ${run.host}`} className="run-live-shot-img" />
+                  </div>
+                ) : null}
+                {liveShots.mobile ? (
+                  <div className="run-live-shot run-live-shot-mobile">
+                    <div className="run-live-shot-bar">
+                      <span className="run-live-dot" />
+                      <span className="run-live-dot" />
+                      <span className="run-live-dot" />
+                      <span className="run-live-shot-url">{run.host} · mobile (390×844)</span>
+                    </div>
+                    <img src={liveShots.mobile} alt={`Live mobile view of ${run.host}`} className="run-live-shot-img" />
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div className="chart-empty">
+                {done ? <Trend size={18} /> : <Spinner label="Capturing live visitor views" size={18} />}
+                <span>{done ? 'No viewport screenshots available.' : 'Waiting for first visitor to render…'}</span>
+              </div>
+            )}
+          </Card>
         </div>
       </main>
 
@@ -318,13 +370,13 @@ function Metric({
 
 function LiveChart({ history, progress }: { history: RunProgress[]; progress: RunProgress | null }) {
   const areaGradId = useId();
-  const points = useMemo(() => {
+  const rawPoints = useMemo(() => {
     if (history.length) return history;
     if (progress) return [progress];
     return [];
   }, [history, progress]);
 
-  if (points.length === 0) {
+  if (rawPoints.length === 0) {
     return (
       <div className="chart-empty">
         <Trend size={18} />
@@ -333,14 +385,10 @@ function LiveChart({ history, progress }: { history: RunProgress[]; progress: Ru
     );
   }
 
-  if (points.length < 2) {
-    return (
-      <div className="chart-empty">
-        <Spinner label="Collecting data" size={18} />
-        <span>Collecting first samples…</span>
-      </div>
-    );
-  }
+  const points =
+    rawPoints.length === 1
+      ? [{ ...rawPoints[0]!, t: Math.max(0, rawPoints[0]!.t - 1), active: 0 }, rawPoints[0]!]
+      : rawPoints;
 
   const W = 600;
   const H = 200;

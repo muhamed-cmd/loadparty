@@ -94,6 +94,8 @@ export interface JobSpec {
   egressSources?: string[];
   /** Dev/local only: allow private & loopback targets. Never enable on public hosted. */
   allowPrivateTargets?: boolean;
+  /** Allow public-to-public cross-site redirects (still 100% SSRF-guarded against private IPs). */
+  allowCrossSiteRedirects?: boolean;
   /** Optional synchronized start (epoch ms). */
   startAt?: number;
   /** Hard deadline for the probe job (epoch ms). */
@@ -583,6 +585,7 @@ export interface RunProgress {
   sessions: number;
   requests: number;
   updatedAt: number;
+  screenshots?: { desktop?: string; mobile?: string };
 }
 
 export interface RunDetailResponse {
@@ -625,6 +628,7 @@ export interface JobProgressPayload {
   errorRate: number;
   sessions: number;
   requests: number;
+  screenshots?: { desktop?: string; mobile?: string };
 }
 
 export interface ApiError {
