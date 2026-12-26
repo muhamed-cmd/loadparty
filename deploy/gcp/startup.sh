@@ -159,6 +159,8 @@ upsert_env TRUST_PROXY "true"
 upsert_env TRUST_PROXY_MODE "xff-rightmost"
 upsert_env TRUSTED_PROXY_IPS "127.0.0.1,::1"
 upsert_env DEMO_TARGET_URL "${PUBLIC_URL}/demo-site/"
+# Remove legacy 0.1.0 loopback egress settings so remote 0.2.0 probes use direct public egress.
+sed -i '/^DEMO_EGRESS_SOURCES=/d;/^DEMO_IP_MODE=/d;/^EGRESS_SOURCES=/d' "${ENV_PATH}"
 chmod 600 "${ENV_PATH}"
 
 cat >/etc/cron.d/loadparty-backup <<'CRON'
