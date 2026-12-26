@@ -46,7 +46,7 @@ export interface Config {
   demoTargetUrl?: string;
   /** Egress sources used ONLY for demo runs (e.g. 127.0.0.1,::1 on a private instance whose public probe has no pool). */
   demoEgressSources: string[];
-  /** When false (default), users can drop any URL and run a test immediately without DNS/meta/.well-known setup. */
+  /** Ownership proof is mandatory outside a local fixture. */
   requireDomainVerification: boolean;
   /** Allow anonymous visitors on non-private instances to trigger quick URL-only tests. */
   allowAnonymousQuickTest: boolean;
@@ -61,6 +61,7 @@ export interface Config {
   maxActiveTests: number;
   testDeadlineGraceMs: number;
   probeStaleMs: number;
+  trustedProxyIps?: string[];
   trustProxy: boolean;
   trustProxyMode: TrustProxyMode;
   brand: typeof BRAND;
@@ -93,7 +94,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   const nodeEnv = process.env.NODE_ENV ?? 'development';
   const isProd = nodeEnv === 'production';
   const port = int(process.env.PORT, 4310);
-  const host = process.env.HOST || '::';
+  const host = process.env.HOST || '127.0.0.1';
   const publicUrl = (process.env.PUBLIC_URL || `http://localhost:${port}`).replace(/\/$/, '');
   const dataDir = resolve(process.env.DATA_DIR || 'data');
   const githubClientId = process.env.GITHUB_CLIENT_ID?.trim();
@@ -119,7 +120,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   if (privateMode && devAuth && !devAuthCode) {
     throw new Error('Private instance with DEV_AUTH=true requires DEV_AUTH_CODE (or set DEV_AUTH=false and configure GitHub OAuth).');
   }
-  const resolvedEgressSources = egressSources.length ? egressSources : allowPrivateTargets ? ['127.0.0.1', '::1'] : [];
+  const resolvedEgressSources = egressSources.length ? egressSources : allowPrivateTargets ? [host === '::1' ? '::1' : '127.0.0.1'] : [];
   const demoEgressSources = csv(process.env.DEMO_EGRESS_SOURCES);
   const effectiveDemoEgress = demoEgressSources.length ? demoEgressSources : resolvedEgressSources;
   const demoIpMode: 'auto' | 'crowd' =
@@ -129,8 +130,8 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   const crowdProvider: Config['crowdProvider'] =
     crowdRaw === 'gcp' ? 'gcp' : crowdRaw === 'vultr' ? 'vultr' : 'none';
 
-  const requireDomainVerification = bool(process.env.REQUIRE_DOMAIN_VERIFICATION, false);
-  const allowAnonymousQuickTest = bool(process.env.ALLOW_ANONYMOUS_QUICK_TEST, !privateMode);
+  const requireDomainVerification = bool(process.env.REQUIRE_DOMAIN_VERIFICATION, true);
+  const allowAnonymousQuickTest = bool(process.env.ALLOW_ANONYMOUS_QUICK_TEST, false);
 
   const cfg: Config = {
     port,
@@ -153,7 +154,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     sessionSecret: process.env.SESSION_SECRET || '',
     allowPrivateTargets,
     probeJoinToken: process.env.PROBE_JOIN_TOKEN || 'dev-probe-join-token',
-    probeLocal: bool(process.env.PROBE_LOCAL, true),
+    probeLocal: bool(process.env.PROBE_LOCAL, !isProd),
     probeRegion: (process.env.PROBE_REGION || 'eu').toLowerCase(),
     probeName: process.env.PROBE_NAME || 'embedded-local',
     ipv4: process.env.PROBE_IPV4 || undefined,
@@ -200,10 +201,11 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
       holdSeconds: Math.max(5, Math.min(120, int(process.env.EU50_HOLD_SECONDS, 20))),
       label: process.env.EU50_LABEL?.trim() || '',
     },
-    fleet: fleetFromEnv(process.env),
+    fleet: undefined, // Cloud mutations are not part of this release.
     maxActiveTests: Math.max(1, int(process.env.MAX_ACTIVE_TESTS, 6)),
     testDeadlineGraceMs: Math.max(10_000, int(process.env.TEST_DEADLINE_GRACE_MS, 30_000)),
     probeStaleMs: Math.max(5_000, int(process.env.PROBE_STALE_MS, 20_000)),
+    trustedProxyIps: csv(process.env.TRUSTED_PROXY_IPS),
     trustProxy: bool(process.env.TRUST_PROXY, false),
     trustProxyMode: parseTrustProxyMode(process.env.TRUST_PROXY_MODE),
     brand: BRAND,
@@ -238,6 +240,22 @@ export function validatePrivateConfig(c: Config): void {
     );
   }
 
+  if (c.allowAnonymousQuickTest) throw new Error('Anonymous testing is restricted to the built-in demo. Disable ALLOW_ANONYMOUS_QUICK_TEST.');
+  if (c.fleet) throw new Error('Automatic VM lifecycle is disabled. Connect a provisioned, isolated worker.');
+  if (!c.isProd && (!['127.0.0.1', 'localhost', '::1'].includes(c.host) ||
+      !['localhost','127.0.0.1','[::1]'].includes(new URL(c.publicUrl).hostname))) {
+    throw new Error('Development mode requires a loopback listener and URL.');
+  }
+  if (c.isProd) {
+    const url = new URL(c.publicUrl);
+    if (!c.requireDomainVerification || c.allowPrivateTargets || c.probeLocal || (c.devAuth && !c.privateMode))
+      throw new Error('Production requires verified public targets, isolated probes and no public developer login.');
+    if (url.protocol !== 'https:' || c.publicUrl !== url.origin) throw new Error('Set PUBLIC_URL to the HTTPS origin.');
+    if (!c.github.enabled && !c.devAuth) throw new Error('Configure authentication before starting production.');
+    if (c.demoTargetUrl && c.demoTargetUrl !== c.publicUrl + '/demo-site/') throw new Error('Demo URL must be the built-in fixture.');
+    if (c.trustProxy && (!c.trustedProxyIps?.length || ['auto','xff-leftmost'].includes(c.trustProxyMode)))
+      throw new Error('Use an explicit proxy mode and TRUSTED_PROXY_IPS.');
+  }
   if (!c.privateMode) return;
   if (!c.ownerEmail) throw new Error('Private instance requires OWNER_EMAIL.');
   if (c.devAuth && !c.devAuthCode) {

@@ -1,9 +1,10 @@
 # LoadParty — single image for app + embedded probe + CLI
-FROM node:24-bookworm-slim AS base
+FROM node:24.24.0-bookworm-slim AS base
 ENV PNPM_HOME=/pnpm
 ENV PATH="$PNPM_HOME:$PATH"
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-RUN npm install -g pnpm@11.9.0 && pnpm --version
+COPY package.json /tmp/manifest/package.json
+RUN npm install -g "$(node -p "require('/tmp/manifest/package.json').packageManager")" && pnpm --version
 
 FROM base AS deps
 WORKDIR /app
@@ -13,7 +14,11 @@ RUN pnpm install --frozen-lockfile
 FROM base AS build
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
-COPY . .
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json tsup.config.ts vite.config.ts ./
+COPY src/ ./src/
+COPY web/ ./web/
+COPY action/gate.mjs ./action/
+COPY public/ ./public/
 RUN pnpm run build && pnpm prune --prod
 
 FROM base AS runtime
@@ -33,10 +38,9 @@ RUN --mount=type=secret,id=extra_ca_cert,required=false \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/public ./public
-COPY --from=build /app/deploy/private /opt/loadparty/private
-COPY --from=build /app/deploy/gcp /opt/loadparty/gcp
+COPY deploy/private/backup.mjs deploy/private/restore.mjs deploy/private/soak.mjs deploy/private/soak-report.mjs deploy/private/soak-accept.mjs deploy/private/soak-policy.mjs /opt/loadparty/private/
 RUN mkdir -p /data /var/lib/loadparty-soak /backups /ms-playwright \
-  && chown -R node:node /data /var/lib/loadparty-soak /backups /app /opt/loadparty /ms-playwright
+  && chown -R node:node /data /var/lib/loadparty-soak /backups
 USER node
 EXPOSE 4310
 VOLUME ["/data"]

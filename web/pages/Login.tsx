@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import type { MetaResponse } from '@core/types';
+import { safeDestination, saveReturn } from '../lib/review';
+import { useMeta } from '../lib/useMeta';
 import { GitHub } from '../components/Icons';
 import { Wordmark } from '../components/Logo';
 import { MarketingHeader } from '../components/MarketingHeader';
@@ -8,23 +9,12 @@ import { ApiError, api } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { useRouter } from '../lib/router';
 
-/**
- * Only permit single-leading-slash relative paths on this origin.
- * Blocks protocol-relative (`//evil.com`), backslash (`/\evil.com`), and control chars.
- */
-export function sanitizeNextPath(raw: string | null | undefined): string {
-  if (!raw) return '/app';
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('/')) return '/app';
-  if (trimmed.startsWith('//') || trimmed.startsWith('/\\')) return '/app';
-  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return '/app';
-  return trimmed;
-}
+export const sanitizeNextPath = safeDestination;
 
 export default function Login() {
   const { user, loading: authLoading, refresh } = useAuth();
   const { replace } = useRouter();
-  const [meta, setMeta] = useState<MetaResponse | null>(null);
+  const { meta, error: settingsError, reload } = useMeta();
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
   const [code, setCode] = useState('');
@@ -38,27 +28,14 @@ export default function Login() {
   });
   const [next] = useState(() => sanitizeNextPath(new URLSearchParams(window.location.search).get('next')));
 
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .meta()
-      .then((m) => {
-        if (!cancelled) setMeta(m);
-      })
-      .catch(() => {
-        /* meta is optional here */
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
   // Already logged in → straight to the app (honour `next` without leaving /login in Back history).
   useEffect(() => {
     if (!authLoading && user) replace(next);
   }, [authLoading, user, replace, next]);
 
-  if (authLoading) {
+  if (settingsError) return <main className='auth-wrap'><Alert tone='warn'>{settingsError} <Button onClick={() => void reload()}>Retry</Button></Alert></main>;
+
+  if (authLoading || !meta) {
     return (
       <div className="page page-auth">
         <MarketingHeader />
@@ -72,7 +49,7 @@ export default function Login() {
   if (user) return null;
 
   const githubEnabled = meta?.auth.github ?? false;
-  const devEnabled = meta?.auth.devAuth ?? true;
+  const devEnabled = meta.auth.devAuth;
   const codeRequired = meta?.auth.devAuthCodeRequired ?? false;
   const privateMode = meta?.auth.privateMode ?? false;
 
@@ -94,7 +71,7 @@ export default function Login() {
         name: name.trim() || undefined,
         code: codeRequired ? code.trim() : undefined,
       });
-      await refresh();
+      if (!(await refresh())?.user) throw new Error('Could not confirm your session. Retry.');
       replace(next);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Sign in failed');
@@ -122,7 +99,7 @@ export default function Login() {
 
           {githubEnabled ? (
             <>
-              <a href="/api/auth/github" className="btn btn-github btn-lg btn-block">
+              <a href="/api/auth/github" onClick={() => saveReturn(next)} className="btn btn-github btn-lg btn-block">
                 <GitHub size={17} /> Continue with GitHub
               </a>
               {devEnabled ? (
@@ -147,7 +124,7 @@ export default function Login() {
                   autoFocus
                 />
               </Field>
-              <Field label="Name" htmlFor="login-name" hint="Optional — used in reports and share links.">
+              <Field label="Name" htmlFor="login-name" hint="Optional display name.">
                 <TextInput
                   id="login-name"
                   type="text"
@@ -183,8 +160,7 @@ export default function Login() {
 
           {!githubEnabled && !devEnabled ? (
             <Alert tone="warn">
-              No sign-in method is configured on this server. Set <code>GITHUB_CLIENT_ID</code>/
-              <code>GITHUB_CLIENT_SECRET</code> or leave <code>DEV_AUTH</code> enabled.
+              Sign-in is unavailable. Contact the instance administrator.
             </Alert>
           ) : null}
 

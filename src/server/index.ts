@@ -2,7 +2,7 @@ import { serve } from '@hono/node-server';
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { BRAND } from '../core/brand.js';
-import { isMainModule } from '../core/net-safety.js';
+import { fileURLToPath } from 'node:url';
 import { startProbe, type ProbeHandle } from '../probe/agent.js';
 import { createApp, type AppContext } from './app.js';
 import { loadConfig, validatePrivateConfig, type Config } from './config.js';
@@ -39,16 +39,19 @@ export async function startServer(overrides: Partial<Config> = {}, deps: StartSe
   const ctx: AppContext = {
     db,
     config,
-    rootDir: resolve(process.cwd()),
+    rootDir: fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../../' : '../', import.meta.url)),
     onDemoReset: () => resetDemoState(),
-    fleet: config.fleet ? new GceFleet(config.fleet, deps.fleetDeps) : undefined,
+    fleet: undefined,
   };
+  watchdog(ctx);
   const app = createApp(ctx);
   const server = serve({ fetch: app.fetch, port: config.port, hostname: config.host });
-  await new Promise<void>((resolveReady, reject) => {
-    server.once('listening', () => resolveReady());
-    server.once('error', (err) => reject(err));
-  });
+  try {
+    await new Promise<void>((resolveReady,reject)=>{
+      server.once('listening',resolveReady);
+      server.once('error',reject);
+    });
+  } catch(e) {db.close();throw e;}
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : config.port;
   if (!process.env.PUBLIC_URL && overrides.publicUrl === undefined) {
@@ -72,6 +75,7 @@ export async function startServer(overrides: Partial<Config> = {}, deps: StartSe
         verbose: process.env.PROBE_VERBOSE === '1',
         log: process.env.PROBE_VERBOSE === '1' ? (m) => console.error(`[probe] ${m}`) : undefined,
       });
+      void probe.done.catch(()=>{console.error('[loadparty] worker stopped unexpectedly');});
     } catch (err) {
       console.error(
         `[loadparty] embedded probe failed to start: ${err instanceof Error ? err.message : String(err)}. The API will run, but tests need a probe.`,
@@ -88,22 +92,8 @@ export async function startServer(overrides: Partial<Config> = {}, deps: StartSe
   }, 5000);
   dog.unref?.();
 
-  let fleetTimer: NodeJS.Timeout | undefined;
-  if (ctx.fleet) {
-    const fleet = ctx.fleet;
-    console.log(
-      `[loadparty] on-demand ${fleet.region} probe VM: ${fleet.cfg.instance} (${fleet.cfg.zone}), idle stop after ${fleet.cfg.idleStopMinutes} min`,
-    );
-    void fleet.refresh(true);
-    fleetTimer = setInterval(() => {
-      fleet.idleTick(db).catch((err) => console.error('[loadparty] fleet idle tick error:', err));
-    }, 30_000);
-    fleetTimer.unref?.();
-  }
-
   const close = async () => {
     clearInterval(dog);
-    if (fleetTimer) clearInterval(fleetTimer);
     if (probe) await probe.stop();
     await new Promise<void>((r) => server.close(() => r()));
     try {
@@ -121,41 +111,6 @@ export async function startServer(overrides: Partial<Config> = {}, deps: StartSe
     close,
     url: config.publicUrl,
   };
-}
-
-async function main() {
-  try {
-    const running = await startServer();
-    const { config } = running;
-    console.log(`\n  ${BRAND.name} v${BRAND.version} — ${BRAND.tagline}`);
-    console.log(`  ➜  App:      ${running.url}`);
-    console.log(`  ➜  API:      ${running.url}/api/health`);
-    console.log(`  ➜  Demo:     ${running.url}/demo-site/  (${config.demoEnabled ? 'enabled' : 'disabled'})`);
-    console.log(
-      `  ➜  Probe:    ${config.probeLocal ? `${config.probeName} (region ${config.probeRegion})` : 'embedded probe disabled'}${config.egressSources.length ? ` · egress: ${config.egressSources.join(', ')}` : ''}`,
-    );
-    console.log(
-      `  ➜  Sign-in:  ${config.devAuth ? 'dev email login enabled' : 'dev login disabled'}${config.github.enabled ? ' · GitHub OAuth enabled' : ''}`,
-    );
-    console.log(
-      `  ➜  Access:   ${config.privateMode ? `PRIVATE (owner ${config.ownerEmail}${config.devAuthCode ? ' + access code' : ''}${config.github.enabled ? ' + GitHub OAuth' : ''})` : 'public/self-hosted'}`,
-    );
-    console.log(`  ➜  Data:     ${config.dataDir}\n`);
-    const shutdown = async () => {
-      console.log('\nShutting down...');
-      await running.close();
-      process.exit(0);
-    };
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
-  } catch (err) {
-    console.error('[loadparty] failed to start:', err);
-    process.exit(1);
-  }
-}
-
-if (isMainModule(import.meta.url)) {
-  main();
 }
 
 export { BRAND };

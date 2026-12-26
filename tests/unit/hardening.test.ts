@@ -154,7 +154,7 @@ describe('control-plane security, multi-probe progress & lease watchdog', () => 
     fixture = await startFixtureTarget();
     srv = await startServer({
       port: 0,
-      host: '::',
+      host: '127.0.0.1',
       dataDir: tmpDir,
       dbPath: join(tmpDir, 'test.db'),
       probeLocal: false,
@@ -220,8 +220,11 @@ describe('control-plane security, multi-probe progress & lease watchdog', () => 
       )
       .run('run_xss_err', 'xss-err-slug', 'https://example.com/', 'example.com', '<script>alert(1)</script>', now, now, now + 60_000);
     const failedPage = await fetch(`${srv.url}/r/xss-err-slug`);
-    expect(failedPage.status).toBe(500);
-    const failedHtml = await failedPage.text();
+    expect(failedPage.status).toBe(404);
+    srv.db.prepare("UPDATE runs SET is_demo=1 WHERE id='run_xss_err'").run();
+    const publicFixture=await fetch(`${srv.url}/r/xss-err-slug`);
+    expect(publicFixture.status).toBe(500);
+    const failedHtml = await publicFixture.text();
     expect(failedHtml).not.toContain('<script>alert(1)</script>');
     expect(failedHtml).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
   });
@@ -314,7 +317,7 @@ describe('control-plane security, multi-probe progress & lease watchdog', () => 
 
     // Send progress from both probes (including a live viewport screenshot) and verify active/sessions/requests/rps are summed
     // and live screenshots are surfaced in progress while stripped from progressHistory.
-    const fakeShot = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
+    const fakeShot = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
     const sendProg = async (
       p: { probeId: string; secret: string },
       job: { jobId: string },
@@ -367,21 +370,28 @@ describe('control-plane security, multi-probe progress & lease watchdog', () => 
     expect(detailJson.progressHistory.every((pt) => pt.screenshots === undefined)).toBe(true);
 
     // Re-registering a probe with the same name & region deactivates the stale row instead of creating ghost probes
+    const previous = await regProbe('p-us', 'us');
     const dupReg = await fetch(`${srv.url}/api/probes/register`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-probe-join-token': 'hardening-join-token-123456' },
       body: JSON.stringify({ name: 'p-us', region: 'us', maxBrowsers: 10 }),
     });
     expect(dupReg.status).toBe(201);
+    const replacement = await dupReg.json() as {probeId:string};
+    expect(replacement.probeId).not.toBe(previous.probeId);
+    const rejected = await fetch(`${srv.url}/api/probes/heartbeat`, {
+      method:'POST', headers:{'content-type':'application/json','x-probe-id':previous.probeId,'x-probe-secret':previous.secret}, body:'{}'
+    });
+    expect(rejected.status).toBe(401);
     const activeUsCount = srv.db
       .prepare("SELECT COUNT(*) AS c FROM probes WHERE name = 'p-us' AND region = 'us' AND status = 'active'")
       .get() as { c: number };
     expect(activeUsCount.c).toBe(1);
 
-    // Real Chromium visitor UAs must not carry bot tokens and must disable AutomationControlled
-    expect(DESKTOP_UA).not.toMatch(/bot|loadparty/i);
-    expect(MOBILE_UA).not.toMatch(/bot|loadparty/i);
-    expect(CHROMIUM_ARGS).toContain('--disable-blink-features=AutomationControlled');
+    // Test traffic is identified on both device profiles.
+    expect(DESKTOP_UA).toMatch(/LoadPartyBot/i);
+    expect(MOBILE_UA).toMatch(/LoadPartyBot/i);
+    expect(CHROMIUM_ARGS).not.toContain('--disable-blink-features=AutomationControlled');
 
     // Simulate expired lease (integer epoch ms) on running jobs and verify watchdog fails the stuck run
     srv.db.prepare('UPDATE jobs SET lease_expires_at = ? WHERE run_id = ?').run(Date.now() - 120_000, runId);
@@ -390,22 +400,14 @@ describe('control-plane security, multi-probe progress & lease watchdog', () => 
     const afterWatchdog = await fetch(`${srv.url}/api/runs/${runId}`, { headers: { cookie } });
     const afterJson = (await afterWatchdog.json()) as { run: { status: string; error?: string } };
     expect(afterJson.run.status).toBe('failed');
-    expect(afterJson.run.error).toMatch(/lease expired|offline/i);
+    expect(afterJson.run.error).toMatch(/lease expired|offline|generation replaced/i);
 
-    // Verify URL-only zero-setup POST /api/quick-test works anonymously with NO domain verification or parameters
-    const unverifiedUrl = `${fixture.url.replace('127.0.0.1', 'localhost')}`;
+    // An unauthenticated quick test is rejected before target validation or job creation.
     const quickRes = await fetch(`${srv.url}/api/quick-test`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ url: unverifiedUrl }),
+      method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:fixture.url}),
     });
-    expect(quickRes.status).toBe(201);
-    const quickData = (await quickRes.json()) as { run: { id: string; visibility: string } };
-    expect(quickData.run.id).toMatch(/^run_/);
-    expect(quickData.run.visibility).toBe('public');
-
-    // Anonymous caller can poll their quick-test run detail
-    const anonPoll = await fetch(`${srv.url}/api/runs/${quickData.run.id}`);
-    expect(anonPoll.status).toBe(200);
+    expect(quickRes.status).toBe(401);
+    expect(await quickRes.json()).toMatchObject({error:'UNAUTHORIZED'});
+    expect((await fetch(`${srv.url}/api/runs/${runId}`)).status).toBe(404);
   });
 });

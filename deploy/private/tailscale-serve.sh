@@ -9,7 +9,7 @@
 set -euo pipefail
 PORT="${PORT:-4310}"
 if ! command -v tailscale >/dev/null 2>&1; then
-  echo "tailscale not found — run deploy/private/setup-host.sh first" >&2
+  echo "tailscale not found — provision an approved client before use" >&2
   exit 1
 fi
 SUDO=""
@@ -25,7 +25,7 @@ fi
 if [[ -n "${DNS}" ]]; then
   echo
   echo "Private URL: https://${DNS}"
-  echo "Use this as PUBLIC_URL in deploy/private/.env (then restart the app)."
+  echo "Use this as PUBLIC_URL in the protected controller env file (then restart the app)."
 else
   echo "Run 'tailscale status' to see this machine's MagicDNS name; URL is https://<name>.<tailnet>.ts.net"
 fi

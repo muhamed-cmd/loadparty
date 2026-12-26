@@ -8,24 +8,30 @@ import net from 'node:net';
 import { chromium } from 'playwright';
 import type { Browser, BrowserContext, BrowserContextOptions, Frame, Page, Request, Response } from 'playwright';
 import { newId } from '../core/format.js';
-import { isSameSiteHost } from '../core/net-safety.js';
+import { BRAND } from '../core/brand.js';
+import { approvedGet, publicUrl, runHeaders } from './policy.js';
 import type { BrowserSession, Cohort, DeviceClass, JobSpec, ResourceItem, SessionError } from '../core/types.js';
 import type { EgressEntry, EgressPlan, TargetInfo } from './egress.js';
-import { pickPersona, userAgentOverride, type BrowserPersona } from './persona.js';
+import { pickPersona, type BrowserPersona } from './persona.js';
 import { RunState } from './state.js';
 import { endpointPath, hostOf, isBlockedHostname, isPrivateAddress, normalizeIp } from './support.js';
 
-export const DESKTOP_UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-export const MOBILE_UA =
-  'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+export const DESKTOP_UA = BRAND.botUa;
+export const MOBILE_UA = BRAND.botUa;
 
 export const CHROMIUM_ARGS = [
   '--disable-dev-shm-usage',
   '--disable-gpu',
-  '--disable-blink-features=AutomationControlled',
+  '--disable-background-networking',
   '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
 ];
+
+export function launchIsolatedBrowser(deadline: number) {
+  if (deadline <= Date.now()) throw new Error('Browser deadline exceeded');
+  const env = Object.fromEntries(['HOME','TMPDIR','TMP','TEMP','PATH','LANG','SYSTEMROOT'].flatMap(k=>process.env[k]?[[k,process.env[k]!]]:[]));
+  return chromium.launch({headless:true, chromiumSandbox:true, args:CHROMIUM_ARGS, env,
+    timeout: Math.max(1,Math.min(30000,deadline-Date.now()))});
+}
 
 export function isMobileVisitor(globalIndex: number, mobileShare: number): boolean {
   return Math.floor((globalIndex + 1) * mobileShare) > Math.floor(globalIndex * mobileShare);
@@ -50,13 +56,10 @@ const NAV_TIMEOUT_MS = 30_000;
 const SETTLE_MAX_MS = 12_000;
 const SETTLE_QUIET_MS = 1_500;
 
-const INIT_SCRIPT = `(() => {
+export const INIT_SCRIPT = `(() => {
   const win = window;
   if (win.__loadpartyInit) return;
   win.__loadpartyInit = true;
-  try {
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true });
-  } catch (e) {}
   const state = { fcp: null, lcp: null, lcpElement: null, cls: 0, longTasks: 0, tbt: 0, ttfbMs: null, domContentLoadedMs: null, loadMs: null };
   function readNavigationTiming() {
     try {
@@ -76,7 +79,7 @@ const INIT_SCRIPT = `(() => {
   }
   readNavigationTiming();
   function lcpInfo(entry) {
-    const info = { tag: null, url: null, text: null, sizeBytes: null };
+    const info = { tag: null, url: null, text: null, sizeBytes: null, paintedArea: null };
     try {
       if (entry.url) info.url = entry.url;
       const el = entry.element;
@@ -87,7 +90,11 @@ const INIT_SCRIPT = `(() => {
           info.text = String(el.textContent).trim().replace(/\\s+/g, ' ').slice(0, 80);
         }
       }
-      if (entry.size) info.sizeBytes = Math.round(entry.size);
+      if (entry.size) info.paintedArea = Math.round(entry.size);
+      if (info.url) {
+        const match = performance.getEntriesByName(info.url, 'resource').at(-1);
+        if (match && match.encodedBodySize > 0) info.sizeBytes = match.encodedBodySize;
+      }
     } catch (e) {}
     return info;
   }
@@ -106,10 +113,14 @@ const INIT_SCRIPT = `(() => {
     }).observe({ type: 'largest-contentful-paint', buffered: true });
   } catch (e) {}
   try {
-    let clsValue = 0;
+    let clsValue = 0, first = -Infinity, last = -Infinity, current = 0;
     new PerformanceObserver((list) => {
       for (const e of list.getEntries()) {
-        if (e.entryType === 'layout-shift' && !e.hadRecentInput) clsValue += e.value;
+        if (e.entryType !== 'layout-shift' || e.hadRecentInput) continue;
+        if (e.startTime - last >= 1000 || e.startTime - first >= 5000) { first = e.startTime; current = 0; }
+        last = e.startTime;
+        current += e.value;
+        clsValue = Math.max(clsValue,current);
       }
       state.cls = clsValue;
     }).observe({ type: 'layout-shift', buffered: true });
@@ -169,7 +180,7 @@ interface InPageResource {
 interface InPageState {
   fcp: number | null;
   lcp: number | null;
-  lcpElement: { tag: string | null; url: string | null; text: string | null; sizeBytes: number | null } | null;
+  lcpElement: { tag: string | null; url: string | null; text: string | null; sizeBytes: number | null; paintedArea?: number | null } | null;
   cls: number;
   longTasks: number;
   tbt: number;
@@ -188,19 +199,37 @@ class SessionCollector {
   endpoints = new Map<string, { requests: number; failed: number; statuses: Map<string, number> }>();
   statusByUrl = new Map<string, number>();
 
+  readonly pending = new Set<Request>();
+  private readonly terminal = new WeakSet<Request>();
+  navigationStart = 0;
+  ttfb?: number;
   constructor(
+    readonly state: RunState,
+    readonly targetUrl: string,
     readonly targetHost: string,
     readonly mainFrame: Frame,
   ) {}
 
-  onRequest(_req: Request): void {
-    this.total++;
+  onRequest(req: Request): void {
+    if (!approvedGet(req.url(),req.method(),this.targetUrl)) return;
+    this.pending.add(req);
+    this.state.inFlight++;
+  }
+
+  private finish(req: Request): boolean {
+    if (this.terminal.has(req) || !this.pending.delete(req)) return false;
+    this.terminal.add(req);
+    this.state.inFlight--;
+    return true;
   }
 
   onResponse(res: Response): void {
     const req = res.request();
+    if (!this.finish(req)) return;
+    this.total++;
     const status = res.status();
     const url = res.url();
+    this.state.recordRequest(status>=400);
     this.statusByUrl.set(url, status);
     let isMainNav = false;
     try {
@@ -210,6 +239,10 @@ class SessionCollector {
     }
     if (isMainNav) {
       this.mainStatus = status;
+      if (status < 300 || status >= 400) {
+        this.ttfb = Math.max(1,Date.now()-this.navigationStart);
+        this.state.recordHtmlTtfb(this.ttfb);
+      }
       this.mainHeaders = Object.fromEntries(Object.entries(res.headers()).map(([k, v]) => [k.toLowerCase(), v]));
     }
     const path = endpointPath(url);
@@ -222,21 +255,31 @@ class SessionCollector {
     if (host && host !== this.targetHost) this.thirdHostCount(host);
     if (status >= 400) {
       this.failedHttp++;
-      this.pushError({ kind: 'http', status, url });
+      this.pushError({ kind: 'http', status, url:publicUrl(url), endpoint:path });
     }
   }
 
-  onRequestFailed(req: Request): void {
+  onRequestFailed(req: Request, timedOut=false): void {
+    if (!this.finish(req)) return;
+    if (this.state.aborted || (!timedOut && /ERR_ABORTED/.test(req.failure()?.errorText ?? ''))) return;
+    this.total++;
     this.failedNetwork++;
-    this.pushError({ kind: 'network', url: req.url(), message: req.failure()?.errorText ?? 'request failed' });
+    const path = endpointPath(req.url(),req.method());
+    const ep = this.endpoints.get(path) ?? {requests:0, failed:0, statuses:new Map<string,number>()};
+    ep.requests++; ep.failed++;
+    ep.statuses.set('network',(ep.statuses.get('network') ?? 0)+1);
+    this.endpoints.set(path,ep);
+    this.state.recordRequest(true);
+    this.pushError({kind:timedOut?'timeout':'network',url:publicUrl(req.url()),endpoint:path,
+      message:timedOut?'Navigation timeout':'Request failed'});
   }
 
   onPageError(err: Error): void {
-    this.pushError({ kind: 'js', message: err.message });
+    this.pushError({ kind: 'js', message: err.name === 'TypeError' ? 'TypeError' : 'Uncaught JavaScript error' });
   }
 
   onConsole(text: string): void {
-    this.pushError({ kind: 'console', message: text.slice(0, 200) });
+    this.pushError({ kind: 'console', message: 'Console error' });
   }
 
   private thirdHosts = new Map<string, number>();
@@ -248,7 +291,7 @@ class SessionCollector {
   }
 
   pushError(err: SessionError): void {
-    if (this.errors.length < 50) this.errors.push(err);
+    if (this.errors.length < 50) this.errors.push({...err,atMs:Date.now(),active:this.state.active+this.state.replayActive});
   }
 }
 
@@ -271,47 +314,40 @@ export async function isPublicHostCached(
 }
 
 export async function installBrowserSafetyGuard(
-  context: BrowserContext,
-  mainFrame: Frame,
-  targetHost: string,
-  hostCache: Map<string, Promise<boolean>>,
-  allowCrossSiteRedirects = false,
+  context: BrowserContext, page: Page, job: JobSpec, state: RunState,
+  hostCache = new Map<string,Promise<boolean>>(),
 ): Promise<void> {
-  await context.route('**/*', async (route) => {
+  const allows = async (url: string, method: string) => {
+    if (state.aborted || !approvedGet(url,method,job.targetUrl)) return false;
+    return job.allowPrivateTargets || await isPublicHostCached(new URL(url).hostname,hostCache);
+  };
+  await context.routeWebSocket('**/*',ws=>{ state.omitted++; return ws.close(); });
+  await context.route('**/*',async route=>{
     const req = route.request();
-    const rawUrl = req.url();
-    if (rawUrl.startsWith('data:') || rawUrl.startsWith('blob:') || rawUrl.startsWith('about:')) {
-      await route.continue().catch(() => undefined);
-      return;
-    }
-    let parsed: URL;
     try {
-      parsed = new URL(rawUrl);
-    } catch {
-      await route.abort('accessdenied').catch(() => undefined);
-      return;
-    }
-    if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)) {
-      await route.abort('accessdenied').catch(() => undefined);
-      return;
-    }
-    let isMainNav = false;
-    try {
-      isMainNav = req.isNavigationRequest() && req.frame() === mainFrame;
-    } catch {
-      isMainNav = false;
-    }
-    if (!allowCrossSiteRedirects && isMainNav && !isSameSiteHost(targetHost, parsed.hostname)) {
-      await route.abort('accessdenied').catch(() => undefined);
-      return;
-    }
-    const safe = await isPublicHostCached(parsed.hostname, hostCache);
-    if (!safe) {
-      await route.abort('accessdenied').catch(() => undefined);
-      return;
-    }
-    await route.continue().catch(() => undefined);
+      if (req.frame().page()===page && await allows(req.url(),req.method()) && !state.aborted) {
+        await route.continue({headers:{...req.headers(), ...runHeaders(job)}});
+        return;
+      }
+    } catch { /* Unknown frames are excluded. */ }
+    state.omitted++;
+    await route.abort('accessdenied').catch(()=>undefined);
   });
+  // Chromium may skip the route handler on subsequent redirect hops. Recheck
+  // every destination at request time, including those hops, before release.
+  const gate = await context.newCDPSession(page);
+  gate.on('Fetch.requestPaused', async event=>{
+    const {requestId,request} = event;
+    try {
+      if (await allows(request.url,request.method) && !state.aborted) {
+        await gate.send('Fetch.continueRequest',{requestId});
+      } else {
+        state.omitted++;
+        await gate.send('Fetch.failRequest',{requestId,errorReason:'AccessDenied'});
+      }
+    } catch { if (!state.aborted) await context.close().catch(()=>undefined); }
+  });
+  await gate.send('Fetch.enable',{patterns:[{urlPattern:'*',requestStage:'Request'}]});
 }
 
 function finalizeSession(
@@ -324,7 +360,8 @@ function finalizeSession(
   const st = collected?.state;
 
   rec.status = collector.mainStatus;
-  rec.ok = collector.mainStatus != null && collector.mainStatus < 400 && !fatal;
+  rec.challengeConfirmed = collector.mainHeaders['cf-mitigated'] === 'challenge';
+  rec.ok = collector.mainStatus != null && collector.mainStatus < 300 && !fatal && !rec.challengeConfirmed;
 
   if (st) {
     rec.metrics = {
@@ -340,8 +377,8 @@ function finalizeSession(
     if (st.lcpElement && (st.lcpElement.tag || st.lcpElement.url)) {
       rec.lcpElement = {
         tag: st.lcpElement.tag ?? 'unknown',
-        url: st.lcpElement.url ?? undefined,
-        text: st.lcpElement.text ?? undefined,
+        url: st.lcpElement.url ? publicUrl(st.lcpElement.url) : undefined,
+        paintedArea: st.lcpElement.paintedArea ?? undefined,
         sizeBytes: st.lcpElement.sizeBytes ?? undefined,
       };
     }
@@ -369,7 +406,7 @@ function finalizeSession(
       third.set(host, entry);
     }
     const status = r.responseStatus || collector.statusByUrl.get(r.name) || 0;
-    slow.push({ url: r.name, type, status, ms: r.duration || 0, bytes: size });
+    slow.push({ url: publicUrl(r.name), type, status, ms: r.duration || 0, bytes: size });
   }
   slow.sort((a, b) => b.ms - a.ms);
 
@@ -385,6 +422,7 @@ function finalizeSession(
 
   rec.requests = {
     total: collector.total,
+    unknownBytes: resources.filter(r=>!r.encodedBodySize && !r.transferSize).length,
     failed: collector.failedHttp + collector.failedNetwork,
     bytes,
     byType: Object.fromEntries([...byType.entries()].map(([k, v]) => [k, v])),
@@ -395,17 +433,13 @@ function finalizeSession(
   rec.errors = collector.errors;
 
   const cacheHeaders: Record<string, string> = {};
-  for (const k of ['cf-cache-status', 'x-vercel-cache', 'x-nextjs-cache', 'x-cache', 'age', 'cache-control', 'server-timing']) {
-    const v = collector.mainHeaders[k];
+  for (const k of ['cf-cache-status', 'x-vercel-cache', 'x-nextjs-cache', 'x-cache', 'age', 'cache-control']) {
+    const v = collector.mainHeaders[k]?.split(/[?#]/)[0]?.slice(0,256);
     if (v != null) cacheHeaders[k] = v;
   }
-  const html =
-    collector.mainHeaders['cf-cache-status'] ??
-    collector.mainHeaders['x-vercel-cache'] ??
-    collector.mainHeaders['x-nextjs-cache'] ??
-    collector.mainHeaders['x-cache'] ??
-    (collector.mainHeaders['age'] != null ? `age=${collector.mainHeaders['age']}` : null) ??
-    null;
+  const html = cacheHeaders['cf-cache-status'] ?? cacheHeaders['x-vercel-cache'] ??
+    cacheHeaders['x-nextjs-cache'] ?? cacheHeaders['x-cache'] ??
+    (cacheHeaders['age'] != null ? 'age=' + cacheHeaders['age'] : null);
   rec.cache = { html, headers: cacheHeaders };
 }
 
@@ -420,6 +454,7 @@ export interface BrowserLoopOptions {
   plan: EgressPlan;
   state: RunState;
   log: (msg: string) => void;
+  browser: Browser;
 }
 
 export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserLoopResult> {
@@ -429,9 +464,9 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
   const sessions: BrowserSession[] = [];
   const hostSafetyCache = new Map<string, Promise<boolean>>();
   let sessionSeq = 0;
-  let egressCursor = 0;
 
-  const browser: Browser = await chromium.launch({ headless: true, args: CHROMIUM_ARGS });
+
+  const browser = opts.browser;
   const browserVersion = (() => {
     try {
       return browser.version();
@@ -449,11 +484,6 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
   const sessionBudgetMs = Math.max(5_000, job.profile.sessionTimeoutMs || 45_000);
   const navTimeoutMs = Math.max(2_000, Math.min(NAV_TIMEOUT_MS, sessionBudgetMs));
 
-  const pickEgress = (): EgressEntry => {
-    const entry = plan.entries[egressCursor % Math.max(1, plan.entries.length)] ?? fallbackEntry();
-    egressCursor++;
-    return entry;
-  };
   const fallbackEntry = (): EgressEntry => ({
     info: { source: 'probe-direct', family: 'v4', verified: false, region: job.region, role: 'probe' },
     kind: 'direct',
@@ -515,6 +545,8 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
         locale: persona.locale,
         timezoneId: persona.timezoneId,
         userAgent: persona.userAgent,
+        serviceWorkers:'block',
+        extraHTTPHeaders:{ ...runHeaders(job),'accept-language':persona.acceptLanguage },
       };
       if (entry.kind === 'bind' && entry.proxyServer) contextOptions.proxy = { server: entry.proxyServer };
       else if (entry.kind === 'proxy' && entry.proxyUrl) {
@@ -523,53 +555,29 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
 
       context = await browser.newContext(contextOptions);
       state.activeContexts.add(context);
+      state.signal.throwIfAborted();
       page = await context.newPage();
       const mainFrame = page.mainFrame();
 
-      // One CDP session per page: consistent UA Client Hints + navigator.platform, and mobile throttling.
-      try {
+      await installBrowserSafetyGuard(context,page,job,state,hostSafetyCache);
+      if (device==='mobile') {
+        const flags = { device:persona.isMobile, cpu:false, network:false };
+        rec.mobileControls = flags;
         const cdp = await context.newCDPSession(page);
-        await cdp.send('Emulation.setUserAgentOverride', userAgentOverride(persona));
-        if (device === 'mobile') {
-          await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
-          await cdp.send('Network.emulateNetworkConditions', {
-            offline: false,
-            latency: 150,
-            downloadThroughput: Math.round((1.6 * 1024 * 1024) / 8),
-            uploadThroughput: Math.round((750 * 1024) / 8),
-          });
-        }
-      } catch (err) {
-        log(`CDP persona/throttling setup failed for session ${rec.id}: ${(err as Error).message}`);
-      }
-
-      if (!job.allowPrivateTargets) {
-        await installBrowserSafetyGuard(context, mainFrame, target.host, hostSafetyCache, !!job.allowCrossSiteRedirects);
-      }
-
-      const isFirstPartyUrl = (rawUrl: string): boolean => {
         try {
-          return isSameSiteHost(target.host, new URL(rawUrl).hostname);
-        } catch {
-          return false;
-        }
-      };
-      const collector = new SessionCollector(target.host, mainFrame);
-      page.on('request', (r) => collector.onRequest(r));
-      page.on('response', (r) => {
-        collector.onResponse(r);
-        // Only count first-party 5xx/429 toward auto-abort so 404 favicons or third-party pixels never abort a run.
-        const firstParty = isFirstPartyUrl(r.url());
-        const isOriginFault = firstParty && (r.status() >= 500 || r.status() === 429);
-        state.recordRequest(isOriginFault);
-      });
-      page.on('requestfailed', (r) => {
-        collector.onRequestFailed(r);
-        const errText = r.failure()?.errorText ?? '';
-        // Ignore normal browser cancellations (e.g. context close / navigation) and third-party failures.
-        const isOriginFault = isFirstPartyUrl(r.url()) && !/ERR_ABORTED/i.test(errText);
-        state.recordRequest(isOriginFault);
-      });
+          await cdp.send('Emulation.setCPUThrottlingRate',{rate:4});
+          flags.cpu = true;
+        } catch { log('CPU throttling unavailable'); }
+        try {
+          await cdp.send('Network.emulateNetworkConditions',{offline:false,latency:150,
+            downloadThroughput:Math.round(1.6*1024*1024/8),uploadThroughput:Math.round(750*1024/8)});
+          flags.network = true;
+        } catch { log('Network throttling unavailable'); }
+      }
+      const collector = new SessionCollector(state,target.url,target.host,mainFrame);
+      page.on('request',r=>collector.onRequest(r));
+      page.on('response',r=>collector.onResponse(r));
+      page.on('requestfailed',r=>collector.onRequestFailed(r));
       page.on('pageerror', (e) => collector.onPageError(e));
       page.on('console', (m) => {
         if (m.type() === 'error') collector.onConsole(m.text());
@@ -582,12 +590,14 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
 
       let fatal = false;
       try {
+        state.signal.throwIfAborted();
+        collector.navigationStart = Date.now();
         await page.goto(target.url, { waitUntil: 'domcontentloaded', timeout: navTimeoutMs });
       } catch (err) {
         fatal = true;
         const msg = (err as Error).message ?? String(err);
-        if (/timeout/i.test(msg)) collector.pushError({ kind: 'timeout', url: target.url, message: msg });
-        else collector.pushError({ kind: 'network', url: target.url, message: msg });
+        rec.error = msg.match(/ERR_[A-Z_]+/)?.[0] ?? (/timeout/i.test(msg)?'Navigation timeout':'Navigation failed');
+        for (const req of collector.pending) if (req.isNavigationRequest()) collector.onRequestFailed(req,/timeout/i.test(msg));
       }
 
       if (!fatal && !state.aborted) {
@@ -655,14 +665,14 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
           /* page may have navigated/closed */
         }
       }
-      rec.finalUrl = page.url();
+      rec.finalUrl = publicUrl(page.url());
+      state.inFlight = Math.max(0,state.inFlight - collector.pending.size);
+      collector.pending.clear();
       finalizeSession(rec, collected, collector, fatal);
-      if (rec.metrics.ttfbMs != null) state.recordHtmlTtfb(rec.metrics.ttfbMs);
+      rec.metrics.ttfbMs = collector.ttfb;
     } catch (err) {
-      rec.error = (err as Error).message ?? String(err);
-      const msg = (err as Error).message ?? String(err);
-      if (/timeout/i.test(msg)) rec.errors.push({ kind: 'timeout', message: msg });
-      else rec.errors.push({ kind: 'network', message: msg });
+      rec.error = 'Browser session stopped';
+      log(rec.error);
     } finally {
       rec.durationMs = Date.now() - startedAt;
       state.endSession();
@@ -682,9 +692,10 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
       ? job.profile.maxSessionsPerVisitor
       : Infinity;
     await state.sleepUntil(t0 + startDelay);
+    const entry = plan.entries[vuIndex % Math.max(1,plan.entries.length)] ?? fallbackEntry();
     let localIndex = 0;
     while (!state.aborted && Date.now() < holdEnd && Date.now() < state.deadlineAt) {
-      const entry = pickEgress();
+
       let session = await runSession(vuIndex, globalIndex, device, localIndex, entry);
       if (
         job.profile.retryTransient &&
@@ -694,8 +705,10 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
       ) {
         log(`session ${session.id} hit a transient error; retrying once`);
         await state.sleep(1_500);
-        if (!state.aborted) {
+        if (!state.aborted && Date.now() < holdEnd && Date.now() < state.deadlineAt) {
           const retry = await runSession(vuIndex, globalIndex, device, localIndex, entry);
+          sessions.push(session);
+          state.browserSessions++;
           retry.attempts = 2;
           session = retry;
         }
@@ -714,7 +727,8 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
   try {
     const workers: Promise<void>[] = [];
     for (let i = 0; i < visitors; i++) workers.push(visitorWorker(i));
-    await Promise.all(workers);
+    try { await Promise.all(workers); }
+    catch (error) { state.abort('Browser worker failed'); await Promise.allSettled(workers); throw error; }
   } finally {
     state.onForceAbort = undefined;
     await browser.close().catch(() => undefined);

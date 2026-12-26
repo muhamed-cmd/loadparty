@@ -1,39 +1,30 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MetaResponse } from '@core/types';
 import { api } from './api';
 
-/** Loads `GET /api/meta` and refreshes on window focus so probe/preset state never stays stale. */
 export function useMeta() {
   const [meta, setMeta] = useState<MetaResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    const load = () => {
-      api
-        .meta()
-        .then((m) => {
-          if (!cancelled) {
-            setMeta(m);
-            setError(null);
-          }
-        })
-        .catch((e) => {
-          if (!cancelled) setError(e instanceof Error ? e.message : 'Failed to load meta');
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
-        });
-    };
-    load();
-    const onFocus = () => load();
-    window.addEventListener('focus', onFocus);
-    return () => {
-      cancelled = true;
-      window.removeEventListener('focus', onFocus);
-    };
+  const sequence = useRef(0);
+  const reload = useCallback(async () => {
+    const n = ++sequence.current;
+    try {
+      const next = await api.meta();
+      if (!next?.auth || !next.demo || !next.defaults || !Array.isArray(next.plans)) throw new Error('Invalid server settings.');
+      if (n !== sequence.current) return null;
+      setMeta(next);
+      setError(null);
+      return next;
+    } catch {
+      if (n === sequence.current) { setMeta(null); setError('Cannot confirm service settings. Check the connection and retry.'); }
+      return null;
+    } finally { if (n === sequence.current) setLoading(false); }
   }, []);
-
-  return { meta, loading, error };
+  useEffect(() => {
+    void reload();
+    window.addEventListener('focus', reload);
+    return () => { ++sequence.current; window.removeEventListener('focus', reload); };
+  }, [reload]);
+  return { meta, loading, error, reload };
 }

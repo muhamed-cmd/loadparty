@@ -13,6 +13,8 @@ export default function Tokens() {
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
   const [plaintext, setPlaintext] = useState<string | null>(null);
+  const [scope, setScope] = useState<'read' | 'run'>('read');
+  const [createdId, setCreatedId] = useState('');
   const [copied, setCopied] = useState(false);
   const [deleting, setDeleting] = useState<ApiToken | null>(null);
 
@@ -32,12 +34,21 @@ export default function Tokens() {
     void load();
   }, [load]);
 
+  useEffect(() => {
+    if (!plaintext) return;
+    const hide = () => { if (document.hidden) setPlaintext(null); };
+    const timer = window.setTimeout(() => setPlaintext(null), 60000);
+    document.addEventListener('visibilitychange', hide);
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', hide); };
+  }, [plaintext]);
+
   async function onCreate(e: FormEvent) {
     e.preventDefault();
     if (!name.trim()) return;
     setCreating(true);
     try {
-      const res = await api.createToken(name.trim());
+      const res = await api.createToken(name.trim(), scope);
+      setCreatedId(res.tokenInfo.id);
       setPlaintext(res.token);
       setCopied(false);
       setName('');
@@ -53,6 +64,8 @@ export default function Tokens() {
     if (!plaintext) return;
     const ok = await copyToClipboard(plaintext);
     if (ok) {
+      setPlaintext(null);
+      toast('Copied. Store this token in a secret manager.', 'success');
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } else {
@@ -64,6 +77,7 @@ export default function Tokens() {
     if (!deleting) return;
     try {
       await api.deleteToken(deleting.id);
+      if (deleting.id === createdId) setPlaintext(null);
       setDeleting(null);
       await load();
       toast('Token revoked', 'success');
@@ -88,12 +102,19 @@ export default function Tokens() {
             <TextInput
               id="token-name"
               type="text"
+              required maxLength={60}
               placeholder="GitHub Action"
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
           </Field>
-          <Button variant="primary" size="md" type="submit" loading={creating}>
+          <Field label="Permissions" htmlFor="token-scope">
+            <select id="token-scope" className="input" value={scope} onChange={(e) => setScope(e.target.value === 'run' ? 'run' : 'read')}>
+              <option value="read">Read reports</option>
+              <option value="run">Read and run tests</option>
+            </select>
+          </Field>
+          <Button variant="primary" size="md" type="submit" loading={creating} disabled={!!plaintext}>
             Create token
           </Button>
         </form>
@@ -101,7 +122,7 @@ export default function Tokens() {
         {plaintext ? (
           <div className="token-plaintext" role="alert">
             <div className="token-plaintext-head">
-              <strong>Copy this token now — it won't be shown again.</strong>
+              <strong>Copy once. This value disappears after copying, leaving this tab or 60 seconds.</strong>
               <div style={{ display: 'flex', gap: 6 }}>
                 <Button
                   variant="secondary"
@@ -124,7 +145,7 @@ export default function Tokens() {
             </div>
             <code className="token-value">{plaintext}</code>
             <p className="token-usage">
-              Usage: <code>LOADPARTY_API_KEY={plaintext} loadparty test https://yoursite.com</code>
+              Store privately as LOADPARTY_API_KEY. Never paste the value directly into a command.
             </p>
           </div>
         ) : null}
@@ -151,7 +172,9 @@ export default function Tokens() {
                   <code className="token-prefix">{t.prefix}…</code>
                 </div>
                 <div className="token-card-meta">
+                  <span>{t.scope === 'run' ? 'Read and run' : 'Read only'}</span>
                   <span>Created {formatDate(t.createdAt)}</span>
+                  <span>{t.expiresAt && Date.parse(t.expiresAt) <= Date.now() ? 'Expired' : 'Expires'} {formatDate(t.expiresAt)}</span>
                   {t.lastUsedAt ? <span>Last used {relativeTime(t.lastUsedAt)}</span> : <span>Never used</span>}
                 </div>
                 <Button
@@ -170,7 +193,8 @@ export default function Tokens() {
         )}
 
         <Alert tone="info" title="Example">
-          <code>LOADPARTY_API_KEY=lp_… loadparty test https://yoursite.com --profile launch</code>
+          Inject <code>LOADPARTY_API_KEY</code> through your secret manager. Replace RUN_ID with the identifier from a run you own.
+          <pre><code>loadparty report RUN_ID --api-url {window.location.origin}</code></pre>
         </Alert>
       </Card>
 

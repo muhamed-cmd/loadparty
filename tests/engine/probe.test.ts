@@ -163,22 +163,11 @@ describe('probe engine', () => {
       expect(s.persona!.timezoneId).toMatch(/^Europe\//);
     }
 
-    // What the target server actually saw: 6 top-level document loads that look like regular Chrome.
-    const docs = fx()
-      .seen.slice(before)
-      .filter((r) => r.path === '/' && r.headers['sec-fetch-dest'] === 'document');
-    expect(docs.length).toBe(6);
+    const docs = fx().seen.slice(before).filter(r=>r.path==='/' && r.headers['sec-fetch-dest']==='document');
+    expect(docs).toHaveLength(6);
     for (const d of docs) {
-      const ua = String(d.headers['user-agent'] ?? '');
-      const ch = String(d.headers['sec-ch-ua'] ?? '');
-      expect(ua).toMatch(/Chrome\/\d+\.0\.0\.0/);
-      expect(ua).not.toMatch(/Headless/i);
-      expect(ch).toContain('"Google Chrome"');
-      expect(ch).not.toMatch(/Headless/i);
-      const al = String(d.headers['accept-language'] ?? '');
-      expect(al).toMatch(/^[a-z]{2}-[A-Z]{2}/);
-      expect(al).toMatch(/;q=0\.9/);
-      expect(d.headers['x-loadparty-run']).toBeUndefined();
+      expect(d.headers['user-agent']).toMatch(/LoadPartyBot/);
+      expect(d.headers['x-loadparty-run']).toBe(job.runId);
     }
   }, 120_000);
 });

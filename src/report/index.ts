@@ -1,3 +1,4 @@
+import {grade,pageGrade,type Grade} from '../core/policy.js';
 import { BRAND } from '../core/brand.js';
 import { verdictLabel } from '../core/diagnoses.js';
 import {
@@ -292,10 +293,10 @@ function buildCtx(report: RunReport, options: RenderReportOptions): Ctx {
   const prov = report.provenance;
   const method = report.method;
   const verdict: Verdict = r.verdict ?? 'inconclusive';
-  const peak = s.peakActive || s.browserVisitors || s.visitorsRequested || 0;
+  const peak = s.peakActive || 0;
   return {
     report,
-    opts: { shareUrl: options.shareUrl ?? '', siteUrl: options.siteUrl ?? '', local: !!options.local },
+    opts: { shareUrl: r.visibility === 'public' ? (options.shareUrl ?? '') : '', siteUrl: options.siteUrl ?? '', local: !!options.local },
     s,
     r,
     prov,
@@ -370,15 +371,15 @@ function lede(c: Ctx): string {
     parts.push('A few signals drifted outside their targets — see “What to fix first” below.');
   }
   parts.push(
-    `p95 TTFB <b>${ms(s.ttfb?.p95)}</b>, mobile LCP <b>${ms(mobileLcp(c)?.p75)}</b>, <b>${pct(s.requestFailureRate)}</b> of ${num(s.requests)} requests failed.`,
+    `p95 TTFB <b>${ms(s.ttfb?.p95)}</b>, mobile LCP <b>${mobileLcp(c) ? ms(mobileLcp(c)?.p75) : 'unavailable'}</b>, <b>${pct(s.requestFailureRate)}</b> of ${num(s.requests)} requests failed.`,
   );
   return `<p class="lede">${parts.join(' ')}</p>`;
 }
 
 function mobileLcp(c: Ctx): RunReport['summary']['lcpMobile'] {
   const m = c.s.lcpMobile;
-  if (m && m.count > 0) return m;
-  return c.s.lcpDesktop;
+  if (m && m.count >= 2) return m;
+  return null;
 }
 
 function renderHero(c: Ctx): string {
@@ -394,7 +395,7 @@ function renderHero(c: Ctx): string {
   chips.push(`<span class="chip"><b>${num(prov.regions.length)}</b> region${prov.regions.length === 1 ? '' : 's'}</span>`);
   const mob = Math.round((prov.mobileShare ?? 0) * 100);
   const desk = 100 - mob;
-  chips.push(`<span class="chip"><b>${desk}/${mob}</b> desktop / mobile</span>`);
+  chips.push(`<span class="chip"><b>${desk}/${mob}</b> desktop / mobile attempts</span>`);
   chips.push(`<span class="chip a">Indicative · 1 run</span>`);
   if (prov.ipModeUsed) chips.push(`<span class="chip">IP mode · <b>${esc(IP_MODE_LABEL[prov.ipModeUsed] ?? prov.ipModeUsed)}</b></span>`);
   if (r.aborted) chips.push(`<span class="chip r">Aborted early</span>`);
@@ -444,44 +445,48 @@ function kpiCls(level: 'ok' | 'warn' | 'bad' | 'neutral'): string {
   return level;
 }
 
+function kpiGrade(status: Grade): 'ok'|'warn'|'bad'|'neutral' {
+  return status==='pass'?'ok':status==='fail'?'bad':status==='warn'?'warn':'neutral';
+}
+
 function renderKpis(c: Ctx): string {
   const { s } = c;
   const items: string[] = [];
 
   // 1. Page availability
   const okSessions = Math.round(s.pageSuccessRate * s.sessions);
-  const pageLevel = s.pageSuccessRate >= 0.99 ? 'ok' : s.pageSuccessRate >= 0.95 ? 'warn' : 'bad';
+  const pageLevel = kpiGrade(pageGrade(s.pageSuccessRate));
   items.push(
     `<div class="kpi ${kpiCls(pageLevel)}"><div class="k">Page availability</div><div class="v">${num(okSessions)}<small>/${num(s.sessions)}</small></div><div class="s">HTML loaded · <b>${num(Math.max(0, s.sessions - okSessions))}</b> failed</div></div>`,
   );
 
   // 2. p95 TTFB
   const ttfb = msValue(s.ttfb?.p95);
-  const ttfbLevel = s.ttfb == null ? 'neutral' : s.ttfb.p95 < 1200 ? 'ok' : s.ttfb.p95 < 2500 ? 'warn' : 'bad';
+  const ttfbLevel = kpiGrade(grade('ttfb',s.ttfb?.p95));
   items.push(
     `<div class="kpi ${kpiCls(ttfbLevel)}"><div class="k">p95 TTFB</div><div class="v">${ttfb.n}<small>${ttfb.u}</small></div><div class="s">p50 ${ms(s.ttfb?.p50)} · p99 ${ms(s.ttfb?.p99)}</div></div>`,
   );
 
   // 3. Mobile LCP p75 (fallback desktop)
-  const useMobile = c.s.lcpMobile != null && c.s.lcpMobile.count > 0;
+  const useMobile = !!mobileLcp(c);
   const lcp = useMobile ? c.s.lcpMobile : c.s.lcpDesktop;
   const lcpV = msValue(lcp?.p75);
   const lcpTarget = useMobile ? 2500 : 2000;
-  const lcpLevel = lcp == null ? 'neutral' : lcp.p75 < lcpTarget ? 'ok' : lcp.p75 < (useMobile ? 4000 : 3000) ? 'warn' : 'bad';
+  const lcpLevel = kpiGrade(grade(useMobile?'mobile':'desktop',lcp?.p75,lcp?.count));
   const lcpOther = useMobile ? ms(c.s.lcpDesktop?.p75) : null;
   items.push(
-    `<div class="kpi ${kpiCls(lcpLevel)}"><div class="k">${useMobile ? 'Mobile' : 'Desktop'} LCP <small>p75</small></div><div class="v">${lcpV.n}<small>${lcpV.u}</small></div><div class="s">${lcpOther ? `desktop ${lcpOther} · ` : ''}target &lt;${lcpTarget >= 1000 ? `${(lcpTarget / 1000).toFixed(1).replace(/\.0$/, '')}s` : `${lcpTarget}ms`}</div></div>`,
+    `<div class="kpi ${kpiCls(lcpLevel)}"><div class="k">${useMobile ? 'Mobile' : 'Desktop'} LCP <small>p75</small></div><div class="v">${lcpV.n}<small>${lcpV.u}</small></div><div class="s">${lcpOther ? `desktop ${lcpOther} · ` : ''}limit ≤${lcpTarget >= 1000 ? `${(lcpTarget / 1000).toFixed(1).replace(/\.0$/, '')}s` : `${lcpTarget}ms`}</div></div>`,
   );
 
   // 4. CLS p75
   const cls = c.s.clsAll?.p75;
-  const clsLevel = c.s.clsAll == null ? 'neutral' : cls! < 0.1 ? 'ok' : cls! < 0.25 ? 'warn' : 'bad';
+  const clsLevel = kpiGrade(grade('cls',cls));
   items.push(
-    `<div class="kpi ${kpiCls(clsLevel)}"><div class="k">CLS <small>p75</small></div><div class="v">${cls == null ? '—' : cls.toFixed(2)}</div><div class="s">${cls == null ? 'no data' : cls < 0.1 ? 'good' : cls < 0.25 ? 'fair' : 'poor'} · target &lt;0.10</div></div>`,
+    `<div class="kpi ${kpiCls(clsLevel)}"><div class="k">CLS <small>p75</small></div><div class="v">${cls == null ? '—' : cls.toFixed(2)}</div><div class="s">${cls == null ? 'no data' : cls <= 0.1 ? 'good' : 'review'} · limit ≤0.10</div></div>`,
   );
 
   // 5. Failed requests
-  const failLevel = s.requestFailureRate < 0.01 ? 'ok' : s.requestFailureRate < 0.05 ? 'warn' : 'bad';
+  const failLevel = kpiGrade(grade('error',s.requestFailureRate));
   const topEp = c.report.errors?.endpoints?.find((e) => e.failures > 0);
   items.push(
     `<div class="kpi ${kpiCls(failLevel)}"><div class="k">Failed requests</div><div class="v">${pct(s.requestFailureRate)}</div><div class="s">${num(s.failedRequests)} of ${num(s.requests)}${topEp ? ` · <b>${num(topEp.failures)}</b> on one endpoint` : ''}</div></div>`,
@@ -592,17 +597,17 @@ function renderRegion(c: Ctx): string {
     );
   }
 
-  const hasMobile = regions.some((r) => r.p75LcpMobileMs != null);
+  const hasMobile = !!mobileLcp(c) && regions.some((r) => r.p75LcpMobileMs != null);
   const lcpHeader = hasMobile ? 'Mobile LCP' : 'LCP p75';
 
   let html =
     `<section class="card"><div class="card-head"><div>` +
     `<p class="section-kicker">By region</p><h2>Latency &amp; experience</h2>` +
-    `<p class="card-sub">${regions.map((r) => `${num(r.visitors)} ${esc(r.region)}`).join(' / ')} concurrent visitors.</p></div></div>`;
+    `<p class="card-sub">${regions.map((r) => `${num(r.visitors)} ${esc(r.region)}`).join(' / ')} assigned visitors.</p></div></div>`;
 
   html += `<div class="table-wrap"><table aria-label="Regional results"><thead><tr><th>Region</th><th class="r">Visitors</th><th class="r">p95 TTFB</th><th class="r">${esc(lcpHeader)}</th><th class="r">Failed</th></tr></thead><tbody>`;
   for (const r of regions) {
-    const lcp = r.p75LcpMobileMs != null ? r.p75LcpMobileMs : r.p75LcpDesktopMs;
+    const lcp = hasMobile ? r.p75LcpMobileMs : r.p75LcpDesktopMs;
     html += `<tr><td class="name">${esc(r.region)}</td><td class="r">${num(r.visitors)}</td><td class="r">${ms(r.p95TtfbMs)}</td><td class="r">${ms(lcp)}</td><td class="r">${pct(r.requestFailureRate)}</td></tr>`;
   }
   if (regions.length > 1) {
@@ -614,7 +619,7 @@ function renderRegion(c: Ctx): string {
   // Device bars
   html += `<div style="margin-top:12px">`;
   html += barRow('Desktop LCP p75', c.s.lcpDesktop?.p75, 5000, 2000);
-  html += barRow('Mobile LCP p75', c.s.lcpMobile?.p75, 5000, 2500);
+  html += barRow('Mobile LCP p75', mobileLcp(c)?.p75, 5000, 2500);
   html += barRow('Desktop TBT', c.s.tbtDesktop?.p75, 700, 200);
   html += barRow('Mobile TBT', c.s.tbtMobile?.p75, 700, 200);
   html += `</div>`;
@@ -629,9 +634,12 @@ function renderFindings(c: Ctx): string {
   const header =
     `<section class="card"><div class="card-head"><div>` +
     `<p class="section-kicker">What to fix first</p>` +
-    `<h2>${findings.length ? `${plural(findings.length, 'fix', 'es')}, in order` : 'Nothing blocking'}</h2>` +
-    `<p class="card-sub">Ranked by launch impact × effort. Each is tied to evidence in this run.</p></div></div>`;
+    `<h2>${findings.length ? `${plural(findings.length, 'fix', 'es')}, in order` : c.verdict === 'pass' && !c.r.aborted ? 'Nothing blocking' : 'Check the evidence'}</h2>` +
+    `<p class="card-sub">Ordered by severity. Confirm proposed causes against your own logs.</p></div></div>`;
 
+  if (!findings.length && (c.verdict !== 'pass' || c.r.aborted || c.s.coverage?.complete === false)) {
+    return header + '<p>Review the checks and workload coverage before making a launch decision.</p></section>';
+  }
   if (!findings.length) {
     const passed = (c.report.checks ?? []).filter((ch) => ch.status === 'pass');
     let body = `<div class="empty"><span class="empty-mark">✓</span><p><b>No launch-blocking issues found.</b></p><p class="small">Every measured signal stayed inside its target for this run.</p></div>`;
@@ -721,9 +729,11 @@ function renderBytes(c: Ctx): string {
   let html =
     `<section class="card"><div class="card-head"><div>` +
     `<p class="section-kicker">Where the bytes went</p><h2>Page weight &amp; LCP</h2>` +
-    `<p class="card-sub">Median desktop session: ${esc(res.pageWeightLabel || '—')}${c.s.requestsPerSession ? ` · ${num(c.s.requestsPerSession)} requests/session` : ''}.</p></div></div>`;
+    `<p class="card-sub">Median desktop weight with known sizes: ${esc(res.pageWeightLabel || '—')}${c.s.requestsPerSession ? ` · ${num(c.s.requestsPerSession)} requests/attempt across devices` : ''}.</p></div></div>`;
 
+  if (res.unknownSizes) html += '<p class="small">'+num(res.unknownSizes)+' sizes unavailable. Totals are lower bounds.</p>';
   if (byType.length) {
+    html += '<h3>Recorded bytes across all attempts</h3>';
     const maxBytes = Math.max(...byType.map((b) => b.bytes ?? 0), 1);
     for (const b of byType) {
       const width = Math.max(2, ((b.bytes ?? 0) / maxBytes) * 100);
@@ -807,20 +817,18 @@ function renderMethod(c: Ctx): string {
 
   if (browserCount > 0 || protocolCount > 0) {
     const bits: string[] = [];
-    if (browserCount > 0) bits.push(`<b>${num(browserCount)} real Chromium browser visitors</b>`);
-    if (protocolCount > 0) bits.push(`<b>${num(protocolCount)} protocol visitors</b> (${num(s.protocolIterations ?? 0)} iterations)`);
+    if (browserCount > 0) bits.push(`<b>${num(browserCount)} assigned Chromium visitors</b>`);
+    if (protocolCount > 0) bits.push(`<b>${num(protocolCount)} assigned replay visitors</b> (${num(s.protocolIterations ?? 0)} iterations)`);
     tested.push(`${bits.join(' + ')} from <b>${num(s.verifiedIps)}/${num(s.uniqueIps)} unique ${prov.ipFamilies?.v6 && !prov.ipFamilies?.v4 ? 'IPv6' : prov.ipFamilies?.v4 && prov.ipFamilies?.v6 ? 'IP' : 'IPv4'} addresses</b> across ${num(prov.regions.length)} region${prov.regions.length === 1 ? '' : 's'}: ${prov.regions.map((r) => esc(r)).join(', ')}.`);
   }
   if (s.sessions > 0) {
     const ramp = method.rampSeconds ?? 0;
     const hold = method.holdSeconds ?? 0;
-    const down = method.downSeconds ?? 0;
-    tested.push(`<b>${num(s.sessions)} sessions</b> over ${esc(durationLabel(method.totalDurationMs))} (${ramp}s ramp · ${hold}s hold · ${down}s down). Each visited the page once, scrolled, and idled.`);
+    const ledger = s.coverage;
+    tested.push(`<b>${num(s.sessions)} browser attempts</b> over ${esc(durationLabel(method.totalDurationMs))}. Planned ramp ${ramp}s and hold ${hold}s. In-flight work drains without a scheduled ramp-down.`);
+    if (ledger) tested.push(ledger.firstTrySuccesses+' first-try and '+ledger.eventualSuccesses+' eventual successes across '+ledger.logicalSessions+' logical sessions. Browser visitors completed '+ledger.browserCompleted+'/'+ledger.browserAssigned+', replay '+ledger.replayCompleted+'/'+ledger.replayAssigned+'.');
+    if (s.protocolTtfb) tested.push('Replay HTML p95 '+ms(s.protocolTtfb.p95)+' for '+num(s.protocolTtfb.count)+' samples, reported separately.');
   }
-  const mob = Math.round((prov.mobileShare ?? 0) * 100);
-  tested.push(`<b>Devices:</b> ${100 - mob}% desktop (unthrottled) / ${mob}% mobile-emulated (throttled CPU + network).`);
-  const cold = prov.coldCohort ?? 0;
-  tested.push(`<b>Cold vs warm:</b> first ${num(cold)} session${cold === 1 ? '' : 's'} fresh; the rest warm.`);
   if (prov.throttling) tested.push(`<b>Throttling:</b> ${esc(prov.throttling)}`);
   if (prov.cacheNote) tested.push(`<b>Cache:</b> ${esc(prov.cacheNote)}`);
   if (method.targetUrl) tested.push(`<b>Target:</b> <code>${esc(method.targetUrl)}</code>${method.targetAddresses?.length ? ` (${method.targetAddresses.map((a) => esc(a)).join(', ')})` : ''}${method.hasIpv6 ? ' · IPv6 present' : ''}.`);
@@ -832,7 +840,7 @@ function renderMethod(c: Ctx): string {
   for (const n of method.notes ?? []) notProven.push(n);
   for (const n of prov.notes ?? []) if (n && !notProven.includes(n)) notProven.push(n);
   notProven.push(
-    'Traffic was not hidden: requests carried an identifiable LoadParty user-agent and header; no WAF evasion was attempted.',
+    'Version 2 workers identify approved requests with LoadPartyBot and X-LoadParty-Run. Check receiver logs to confirm delivery.',
   );
 
   let html =
@@ -914,11 +922,9 @@ function renderMeta(c: Ctx): string {
   lines.push(`<meta property="og:description" content="${attr(desc)}">`);
   lines.push(`<meta property="og:type" content="website">`);
   if (!c.opts.local && c.opts.shareUrl) lines.push(`<meta property="og:url" content="${attr(c.opts.shareUrl)}">`);
-  if (!c.opts.local) lines.push(`<meta property="og:image" content="${attr((c.opts.siteUrl || '') + '/preview-report.png')}">`);
   lines.push(`<meta name="twitter:card" content="summary_large_image">`);
   lines.push(`<meta name="twitter:title" content="${attr(title)}">`);
   lines.push(`<meta name="twitter:description" content="${attr(desc)}">`);
-  if (!c.opts.local) lines.push(`<meta name="twitter:image" content="${attr((c.opts.siteUrl || '') + '/preview-report.png')}">`);
   lines.push(`<meta name="color-scheme" content="light">`);
   lines.push(
     `<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%236254f5'/%3E%3Cpath d='M6 22H10L13.2 12.5L15.6 17.5L18.6 7.5' fill='none' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='24' cy='6.5' r='2' fill='%23fff'/%3E%3Ccircle cx='21' cy='13' r='1.3' fill='%23fff' opacity='.85'/%3E%3C/svg%3E">`,

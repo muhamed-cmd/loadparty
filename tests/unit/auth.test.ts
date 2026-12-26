@@ -119,8 +119,11 @@ describe('private single-owner mode', () => {
     const ownerTok = createApiToken(db, owner.id, 'owner token').token;
     const strangerTok = createApiToken(db, stranger.id, 'stranger token').token;
     const bearer = (token: string) => ({ req: { header: (name: string) => (name.toLowerCase() === 'authorization' ? `Bearer ${token}` : undefined) } }) as any;
-    const cookieCtx = (uid: string) => ({ req: { header: (name: string) => (name.toLowerCase() === 'cookie' ? `lp_session=${encodeURIComponent(signSession(uid, privateConfig.sessionSecret))}` : undefined) } }) as any;
-
+    const cookieCtx = (uid:string)=>{
+      let cookie='';
+      setSessionCookie({header:(_name:string,value:string)=>{cookie=value.split(';')[0];}} as any,uid,privateConfig,db);
+      return {req:{header:(name:string)=>name.toLowerCase()==='cookie'?cookie:undefined}} as any;
+    };
     expect(resolveAuth(bearer(ownerTok), db, privateConfig).user?.email).toBe('owner@example.test');
     expect(resolveAuth(bearer(strangerTok), db, privateConfig).user).toBeNull();
     expect(resolveAuth(cookieCtx(owner.id), db, privateConfig).user?.email).toBe('owner@example.test');

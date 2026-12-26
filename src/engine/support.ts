@@ -200,6 +200,7 @@ export interface EgressProxy {
 }
 
 export interface EgressProxyOptions {
+  targetUrl: string;
   allowPrivateTargets?: boolean;
   socketTimeoutMs?: number;
 }
@@ -227,10 +228,16 @@ function parseConnectAuthority(rawTarget: string): { host: string; port: number 
   return { host, port };
 }
 
-export function createEgressProxy(localAddress: string, opts: EgressProxyOptions = {}): Promise<EgressProxy> {
+export function approvedTunnel(target: URL, host: string, port: number): boolean {
+  return target.protocol === 'https:' && normalizeIp(target.hostname) === host.toLowerCase() &&
+    port === Number(target.port || 443);
+}
+
+export function createEgressProxy(localAddress: string, opts: EgressProxyOptions): Promise<EgressProxy> {
   const clean = normalizeIp(localAddress);
   const family: 4 | 6 = net.isIPv6(clean) ? 6 : 4;
-  const allowPrivateTargets = opts.allowPrivateTargets ?? true;
+  const approved = new URL(opts.targetUrl);
+  const allowPrivateTargets = opts.allowPrivateTargets === true;
   const socketTimeoutMs = opts.socketTimeoutMs ?? 45_000;
   const lookup = allowPrivateTargets ? undefined : createSafeLookup();
   const sockets = new Set<net.Socket>();
@@ -263,9 +270,10 @@ export function createEgressProxy(localAddress: string, opts: EgressProxyOptions
       res.end('absolute-form https unsupported');
       return;
     }
-    if (isTargetForbidden(target.hostname)) {
+    if (req.method !== 'GET' || target.origin !== approved.origin || target.username || target.password ||
+        isTargetForbidden(target.hostname)) {
       res.writeHead(403);
-      res.end('forbidden private/metadata target');
+      res.end('forbidden destination');
       return;
     }
 
@@ -325,7 +333,7 @@ export function createEgressProxy(localAddress: string, opts: EgressProxyOptions
       }
       return;
     }
-    if (isTargetForbidden(parsed.host)) {
+    if (!approvedTunnel(approved, parsed.host, parsed.port) || isTargetForbidden(parsed.host)) {
       try {
         netClient.end('HTTP/1.1 403 Forbidden\r\n\r\n');
       } catch {
@@ -469,7 +477,7 @@ function proxyEndpoint(proxyUrl: string): { protocol: 'http:' | 'https:'; host: 
   };
 }
 
-function httpsAgentViaProxy(proxyUrl: string, timeoutMs: number): https.Agent {
+function httpsAgentViaProxy(proxyUrl: string, timeoutMs: number, signal?: AbortSignal): https.Agent {
   const { protocol, host, port } = proxyEndpoint(proxyUrl);
   const auth = proxyAuth(proxyUrl);
   const agent = new https.Agent({ keepAlive: false });
@@ -493,6 +501,10 @@ function httpsAgentViaProxy(proxyUrl: string, timeoutMs: number): https.Agent {
       done(err);
     };
 
+    const cancel = () => fail(new Error('Request cancelled'));
+    if (signal?.aborted) return cancel();
+    signal?.addEventListener('abort',cancel,{once:true});
+    socket.once('close',()=>signal?.removeEventListener('abort',cancel));
     socket.setTimeout(timeoutMs, () => fail(new Error('proxy CONNECT timeout')));
     socket.once('error', (e) => fail(e as Error));
     socket.once(onReadyEvent, () => {
@@ -537,6 +549,7 @@ function directRequest(
   via: ViaOptions,
   timeoutMs: number,
   allowPrivateTargets: boolean,
+  signal?: AbortSignal,
 ): Promise<RawResponse> {
   const mod = u.protocol === 'https:' ? https : http;
   const localAddr = via.localAddress ? normalizeIp(via.localAddress) : undefined;
@@ -546,6 +559,7 @@ function directRequest(
     const started = Date.now();
     const req = mod.request(
       {
+        signal,
         hostname: normalizeIp(u.hostname),
         port: u.port ? Number(u.port) : undefined,
         path: u.pathname + u.search,
@@ -572,6 +586,7 @@ function proxyHttpRequest(
   method: string,
   headers: Record<string, string>,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<RawResponse> {
   const { protocol, host, port } = proxyEndpoint(proxyUrl);
   const mod = protocol === 'https:' ? https : http;
@@ -582,6 +597,7 @@ function proxyHttpRequest(
     const started = Date.now();
     const req = mod.request(
       {
+        signal,
         host,
         port,
         method,
@@ -605,17 +621,19 @@ function proxyHttpsRequest(
   method: string,
   headers: Record<string, string>,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<RawResponse> {
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const req = https.request(
       {
+        signal,
         hostname: normalizeIp(u.hostname),
         port: u.port ? Number(u.port) : 443,
         path: u.pathname + u.search,
         method,
         headers,
-        agent: httpsAgentViaProxy(proxyUrl, timeoutMs),
+        agent: httpsAgentViaProxy(proxyUrl, timeoutMs,signal),
       },
       (res) => {
         const ttfbMs = Date.now() - started;
@@ -629,6 +647,7 @@ function proxyHttpsRequest(
 }
 
 export interface RequestViaOptions {
+  signal?: AbortSignal;
   method?: string;
   headers?: Record<string, string>;
   via?: ViaOptions;
@@ -642,6 +661,7 @@ export interface RequestViaOptions {
  * for HTTPS). Does not follow redirects.
  */
 export function requestVia(url: string, opts: RequestViaOptions = {}): Promise<RawResponse> {
+  opts.signal?.throwIfAborted();
   const method = opts.method ?? 'GET';
   const headers = opts.headers ?? {};
   const via = opts.via ?? {};
@@ -664,13 +684,13 @@ export function requestVia(url: string, opts: RequestViaOptions = {}): Promise<R
   }
   if (via.proxy) {
     try {
-      if (u.protocol === 'https:') return proxyHttpsRequest(via.proxy, u, method, headers, timeoutMs);
-      return proxyHttpRequest(via.proxy, u, method, headers, timeoutMs);
+      if (u.protocol === 'https:') return proxyHttpsRequest(via.proxy, u, method, headers, timeoutMs, opts.signal);
+      return proxyHttpRequest(via.proxy, u, method, headers, timeoutMs, opts.signal);
     } catch (err) {
       return Promise.reject(err);
     }
   }
-  return directRequest(u, method, headers, via, timeoutMs, allowPrivateTargets);
+  return directRequest(u, method, headers, via, timeoutMs, allowPrivateTargets,opts.signal);
 }
 
 /** Lowercase header names (Node http already lowercases; Playwright does not). */
@@ -680,10 +700,10 @@ export function lowerHeaderObject(headers: Record<string, string>): Record<strin
   return out;
 }
 
-export function endpointPath(rawUrl: string): string {
+export function endpointPath(rawUrl: string, method = 'GET'): string {
   try {
     const u = new URL(rawUrl);
-    return u.pathname || '/';
+    return method.toUpperCase()+' '+u.origin+(u.pathname || '/');
   } catch {
     return '/';
   }

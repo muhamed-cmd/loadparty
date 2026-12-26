@@ -19,3 +19,8 @@ deploy/gcp/backups/
 node_modules/.cache/
 .cache/
 .DS_Store
+**/.credentials*
+**/.env*
+**/*.db*
+**/*.pem
+**/*.key

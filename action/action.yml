@@ -7,13 +7,12 @@ branding:
 inputs:
   api_url:
     description: 'LoadParty control plane URL'
-    required: false
-    default: 'http://localhost:4310'
+    required: true
   api_key:
     description: 'LoadParty API token (create one in the dashboard under API tokens)'
     required: true
   url:
-    description: 'Public URL to test (must be verified on hosted LoadParty; preview hosts get a small sandbox)'
+    description: 'Authorised and verified URL without credentials, query or fragment'
     required: true
   profile:
     description: 'Test profile: launch, crowd or scale'
@@ -32,7 +31,7 @@ inputs:
     description: 'Comma-separated regions (e.g. eu,us)'
     required: false
   visibility:
-    description: 'private or public report visibility'
+    description: 'Private only. Publish separately after review.'
     required: false
     default: 'private'
   budget_p95_ttfb:
@@ -44,6 +43,10 @@ inputs:
   budget_error_rate:
     description: 'Fail if request failure rate exceeds this percent (e.g. 2)'
     required: false
+  mode:
+    description: 'release requires PASS by default. report-only accepts any completed verdict, enforcing explicit budgets.'
+    required: false
+    default: 'release'
   fail_on_caveats:
     description: 'Fail unless the verdict is PASS'
     required: false
@@ -51,12 +54,14 @@ inputs:
   wait_seconds:
     description: 'Maximum seconds to wait for the report'
     required: false
-    default: '360'
+    default: ''
 outputs:
+  gate_passed:
+    description: 'Whether the selected gate passed'
   run_id:
     description: 'LoadParty run id'
   report_url:
-    description: 'Shareable report URL'
+    description: 'Private report URL requiring owner access'
   verdict:
     description: 'pass | caveats | fail | inconclusive'
   p95_ttfb_ms:
@@ -66,5 +71,5 @@ outputs:
   error_rate:
     description: 'Request failure rate as a fraction'
 runs:
-  using: 'node20'
+  using: 'node24'
   main: 'index.mjs'

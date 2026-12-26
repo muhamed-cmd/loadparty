@@ -1,3 +1,4 @@
+import { setupBilling } from './billing.js';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
 import { createRequire } from 'node:module';
 import { mkdirSync } from 'node:fs';
@@ -13,7 +14,9 @@ export function openDb(path: string): Db {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
-  migrate(db);
+  db.exec('BEGIN IMMEDIATE');
+  try { migrate(db); db.exec('COMMIT'); }
+  catch (err) { db.exec('ROLLBACK'); db.close(); throw err; }
   return db;
 }
 
@@ -106,6 +109,7 @@ export function migrate(db: Db): void {
       deadline_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_runs_user ON runs(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS runs_history ON runs(user_id,created_at DESC,id DESC);
     CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
     CREATE INDEX IF NOT EXISTS idx_runs_host_status ON runs(host, status);
     CREATE TABLE IF NOT EXISTS jobs (
@@ -131,6 +135,42 @@ export function migrate(db: Db): void {
   `);
   ensureColumn(db, 'users', 'github_id', 'INTEGER');
   ensureColumn(db, 'jobs', 'progress_json', 'TEXT');
+  ensureColumn(db, 'runs', 'share_until', 'INTEGER');
+  ensureColumn(db, 'runs', 'aggregation_until', 'INTEGER');
+  ensureColumn(db, 'jobs', 'result_hash', 'TEXT');
+  ensureColumn(db, 'probes', 'attested', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'probes', 'canary_at', 'INTEGER');
+  ensureColumn(db, 'api_tokens', 'scope', "TEXT NOT NULL DEFAULT 'read'");
+  ensureColumn(db, 'api_tokens', 'expires_at', 'INTEGER NOT NULL DEFAULT 0');
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS unique_github_subject ON users(github_id) WHERE github_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS sessions (digest TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS limits (digest TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS limits_expiry ON limits(expires_at);
+    CREATE TABLE IF NOT EXISTS intents (user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, intent TEXT NOT NULL, fingerprint TEXT NOT NULL,
+      run_id TEXT, cancelled INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, PRIMARY KEY(user_id,intent));
+    CREATE TABLE IF NOT EXISTS usage_ledger (run_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('reserved','consumed','refunded')));
+    CREATE INDEX IF NOT EXISTS usage_period ON usage_ledger(user_id,created_at);
+    INSERT OR IGNORE INTO usage_ledger SELECT id,user_id,created_at,
+      CASE WHEN status IN ('failed','aborted') AND started_at IS NULL THEN 'refunded' WHEN started_at IS NULL AND status='queued' THEN 'reserved' ELSE 'consumed' END
+      FROM runs WHERE is_demo=0 AND user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM settings WHERE key='usage_migrated_v2');
+    INSERT OR IGNORE INTO settings VALUES('usage_migrated_v2','yes');
+    CREATE TRIGGER IF NOT EXISTS settle_usage AFTER UPDATE OF status ON runs
+      WHEN NEW.status IN ('running','completed','aborted','failed')
+      BEGIN UPDATE usage_ledger SET state=CASE WHEN NEW.status IN ('failed','aborted') AND NEW.started_at IS NULL THEN 'refunded' ELSE 'consumed' END
+        WHERE run_id=NEW.id AND state='reserved'; END;
+    UPDATE runs SET visibility='private' WHERE is_demo=0 AND visibility='public' AND share_until IS NULL;
+    CREATE TRIGGER IF NOT EXISTS stop_siblings AFTER UPDATE OF status ON runs
+      WHEN NEW.status IN ('failed','aborted')
+      BEGIN
+        UPDATE jobs SET abort_requested=1, status='aborted', finished_at=NEW.finished_at WHERE run_id=NEW.id AND status='queued';
+        UPDATE jobs SET abort_requested=1 WHERE run_id=NEW.id AND status='running';
+      END;
+    UPDATE jobs SET status='aborted', abort_requested=1, finished_at=coalesce(finished_at,created_at)
+      WHERE status='queued' AND run_id IN (SELECT id FROM runs WHERE status IN ('completed','failed','aborted'));
+  `);
+  setupBilling(db);
 }
 
 export function getSetting(db: Db, key: string): string | null {
@@ -163,6 +203,7 @@ export function createUser(
         const emailConflict = db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').get(email, byGh.id) as
           | { id: string }
           | undefined;
+        if (emailConflict) throw new Error('Identity conflict');
         if (!emailConflict) {
           db.prepare('UPDATE users SET email = ?, avatar_url = COALESCE(?, avatar_url) WHERE id = ?').run(
             email,
@@ -177,13 +218,8 @@ export function createUser(
   }
   const existing = db.prepare('SELECT * FROM users WHERE email = ?').get(email) as unknown as UserRow | undefined;
   if (existing) {
-    if (input.githubId != null && existing.github_id == null) {
-      db.prepare('UPDATE users SET github_id = ?, avatar_url = COALESCE(?, avatar_url) WHERE id = ?').run(
-        input.githubId,
-        input.avatarUrl ?? null,
-        existing.id,
-      );
-      return db.prepare('SELECT * FROM users WHERE id = ?').get(existing.id) as unknown as UserRow;
+    if (input.githubId != null || existing.github_id != null) {
+      throw new Error('Account already belongs to a different sign-in identity.');
     }
     return existing;
   }
@@ -219,6 +255,8 @@ export interface TokenRow {
   prefix: string;
   token_hash: string;
   created_at: number;
+  scope: string;
+  expires_at: number;
   last_used_at: number | null;
 }
 
@@ -261,6 +299,7 @@ export interface RunRow {
   mode: string;
   status: string;
   verdict: string | null;
+  share_until?: number | null;
   visibility: string;
   is_demo: number;
   sandbox: number;
@@ -289,6 +328,7 @@ export interface JobRow {
   status: string;
   job_json: string;
   progress_json?: string | null;
+  result_hash?: string | null;
   result_json: string | null;
   error: string | null;
   abort_requested: number;

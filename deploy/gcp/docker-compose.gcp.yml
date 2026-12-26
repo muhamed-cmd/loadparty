@@ -1,24 +1,14 @@
-# LoadParty — Google Cloud Compute Engine 24/7 1-week soak stack.
+# LoadParty 0.2.0 — Google Cloud Compute Engine production controller stack.
 #
-# Default private IAP tunnel mode (zero public web ports, loopback-only :4310):
-#   cd /opt/loadparty
-#   cp deploy/gcp/.env.gcp.example deploy/gcp/.env && chmod 600 deploy/gcp/.env
-#   docker compose -f deploy/gcp/docker-compose.gcp.yml up -d --build
-#
-# Optional automatic Let's Encrypt HTTPS domain mode (requires LOADPARTY_DOMAIN in .env):
-#   docker compose -f deploy/gcp/docker-compose.gcp.yml --profile https up -d --build
+# Runs the hardened 0.2.0 controller on loopback (:4310) behind Caddy automatic HTTPS (:80/:443),
+# with isolated remote worker probes (PROBE_LOCAL=false), mandatory domain verification, and
+# Cloud Logging (gcplogs).
 name: loadparty-gcp
 
 x-logging: &logging
   driver: gcplogs
   options:
     gcp-log-cmd: "true"
-
-x-image: &image
-  build:
-    context: ../..
-    dockerfile: Dockerfile
-  image: loadparty/loadparty:local
 
 services:
   app:
@@ -32,22 +22,24 @@ services:
     environment:
       NODE_ENV: production
       PORT: "4310"
-      HOST: "::"
+      HOST: "127.0.0.1"
       DATA_DIR: /data
-    # Host networking gives direct access to the GCE metadata server (169.254.169.254) for
-    # on-demand EU probe start/stop, binds :4310 on the VPC NIC for IAP & remote probes, and
-    # eliminates Docker bridge MTU overhead. Perimeter access is enforced by VPC firewall rules.
+      PROBE_LOCAL: "false"
+      ALLOW_PRIVATE_TARGETS: "false"
+      ALLOW_ANONYMOUS_QUICK_TEST: "false"
+      REQUIRE_DOMAIN_VERIFICATION: "true"
+      TRUST_PROXY: "true"
+      TRUST_PROXY_MODE: "xff-rightmost"
+      TRUSTED_PROXY_IPS: "127.0.0.1,::1"
     network_mode: host
     volumes:
       - loadparty-data:/data
     restart: unless-stopped
     init: true
-    shm_size: "1gb"
-    pids_limit: 4096
-    ulimits:
-      nofile:
-        soft: 65535
-        hard: 65535
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - "ALL"
     stop_grace_period: 30s
     logging: *logging
     healthcheck:
@@ -57,32 +49,20 @@ services:
       retries: 5
       start_period: 25s
 
-  # 24/7 soak harness: health checks every minute + small/medium/heavy runs for 7 days.
-  # Exits 0 after SOAK_DAYS; restart:on-failure restarts it only on unexpected crashes.
-  soak:
-    image: loadparty/loadparty:local
-    pull_policy: never
-    command: ["node", "/opt/loadparty/private/soak.mjs"]
-    env_file:
-      - path: .env
-        required: true
-    environment:
-      SOAK_API_URL: http://127.0.0.1:4310
-      SOAK_STATE_DIR: /var/lib/loadparty-soak
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["https"]
+    command: ["caddy", "reverse-proxy", "--from", "${LOADPARTY_DOMAIN:?LOADPARTY_DOMAIN is required}", "--to", "127.0.0.1:4310"]
     network_mode: host
     volumes:
-      - loadparty-data:/data:ro
-      - ./soak-data:/var/lib/loadparty-soak
+      - caddy-data:/data
+      - caddy-config:/config
     depends_on:
       app:
-        condition: service_healthy
-    restart: on-failure
-    healthcheck:
-      disable: true
-    init: true
+        condition: service_started
+    restart: unless-stopped
     logging: *logging
 
-  # One-shot consistent SQLite backup (`docker compose -f deploy/gcp/docker-compose.gcp.yml run --rm backup`).
   backup:
     image: loadparty/loadparty:local
     pull_policy: never
@@ -101,30 +81,6 @@ services:
     healthcheck:
       disable: true
     logging: *logging
-
-  # Optional automatic HTTPS reverse proxy when LOADPARTY_DOMAIN points to this GCE VM's external IP.
-  caddy:
-    image: caddy:2-alpine
-    profiles: ["https"]
-    command: ["caddy", "reverse-proxy", "--from", "${LOADPARTY_DOMAIN:-localhost}", "--to", "app:4310"]
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
-    volumes:
-      - caddy-data:/data
-      - caddy-config:/config
-    depends_on:
-      app:
-        condition: service_healthy
-    restart: unless-stopped
-    logging: *logging
-
-networks:
-  default:
-    driver: bridge
-    driver_opts:
-      com.docker.network.driver.mtu: "1460"
 
 volumes:
   loadparty-data:

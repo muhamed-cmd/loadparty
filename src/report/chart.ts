@@ -69,17 +69,9 @@ export function renderChart(report: RunReport): string {
     }
   }
 
-  // Low vs peak p95 (real numbers from the series).
-  const lowBand = raw
-    .filter((p) => (p.active ?? 0) <= Math.max(1, maxActive * 0.35))
-    .map((p) => p.p95TtfbMs)
-    .filter((v): v is number => v != null && Number.isFinite(v));
-  const highBand = raw
-    .filter((p) => (p.active ?? 0) >= maxActive * 0.7)
-    .map((p) => p.p95TtfbMs)
-    .filter((v): v is number => v != null && Number.isFinite(v));
-  const lowP95 = percentile(lowBand, 0.95);
-  const peakP95 = percentile(highBand, 0.95);
+  // Read pooled sample percentiles from the reducer. Never take a percentile of percentiles.
+  const lowP95 = report.summary.lowP95;
+  const peakP95 = report.summary.peakP95;
 
   const x = (t: number): number => L + ((t - minT) / tSpan) * IW;
   const yV = (v: number): number => T + IH - (Math.min(v, activeScale) / activeScale) * IH;
@@ -136,7 +128,7 @@ export function renderChart(report: RunReport): string {
   }
 
   // error window shading
-  if (firstError && firstError.t > minT) {
+  if (firstError && firstError.t >= minT) {
     const x0 = x(firstError.t);
     parts.push(`<rect x="${x0.toFixed(1)}" y="${T}" width="${(W - R - x0).toFixed(1)}" height="${IH}" fill="#fff8e8" opacity=".7"/>`);
     parts.push(`<line x1="${x0.toFixed(1)}" y1="${T}" x2="${x0.toFixed(1)}" y2="${H - B}" stroke="#e5b04a" stroke-dasharray="4 4" stroke-width="1.2"/>`);
@@ -155,6 +147,14 @@ export function renderChart(report: RunReport): string {
   parts.push(`<path d="${area.join(' ')}" fill="url(#lpArea)"/>`);
   parts.push(`<path d="${aLine.join(' ')}" fill="none" stroke="#a79dff" stroke-width="2"/>`);
 
+  if (report.summary.protocolVisitors > 0) {
+    for (const [field,colour] of [['browserActive','#126b5c'],['replayActive','#b26c03']] as const) {
+      const samples=pts.filter(p=>p[field]!=null);
+      if (!samples.length) continue;
+      const path=samples.map((p,i)=>(i?'L':'M')+x(p.t).toFixed(1)+' '+yV(p[field]!).toFixed(1)).join(' ');
+      parts.push('<path d="'+path+'" stroke="'+colour+'" stroke-width="1.75" fill="none"/>');
+    }
+  }
   // p95 line + points
   const pPts: string[] = [];
   for (let i = 0; i < pts.length; i++) {
@@ -173,7 +173,7 @@ export function renderChart(report: RunReport): string {
   }
 
   // "errors begin" annotation
-  if (firstError && firstError.t > minT) {
+  if (firstError && firstError.t >= minT) {
     const ex = x(firstError.t);
     const ev = firstError.active ?? 0;
     const ey = yV(ev);
@@ -202,12 +202,14 @@ export function renderChart(report: RunReport): string {
   const legend =
     `<div class="chart-legend">` +
     `<span><i style="background:#d9d4ff"></i>Active visitors</span>` +
+    (report.summary.protocolVisitors ? '<span><i style="background:#126b5c"></i>Browsers</span><span><i style="background:#b26c03"></i>Replay</span>' : '') +
     `<span><span class="ln" style="background:#6254f5"></span>p95 TTFB</span>` +
     (firstError ? `<span><i style="background:#e5a01c;border-radius:99px"></i>Errors begin</span>` : '') +
     `</div>`;
 
   // note pills
   const pills: string[] = [];
+  if (report.summary.protocolVisitors) pills.push('<span class="note-pill">Separate peaks · browsers '+report.summary.browserPeak+' · replay '+report.summary.replayPeak+'</span>');
   if (lowP95 != null && peakP95 != null) {
     pills.push(`<span class="note-pill"><b>p95 TTFB</b> ${escapeHtml(formatMs(lowP95))} low load → ${escapeHtml(formatMs(peakP95))} peak</span>`);
   } else if (maxP95 > 0) {
@@ -216,7 +218,7 @@ export function renderChart(report: RunReport): string {
   const cold = report.summary?.coldP95TtfbMs;
   const warm = report.summary?.warmP95TtfbMs;
   if (cold != null && warm != null) {
-    pills.push(`<span class="note-pill"><b>Cold cohort</b> p95 ${escapeHtml(formatMs(cold))} vs warm ${escapeHtml(formatMs(warm))}</span>`);
+    pills.push(`<span class="note-pill"><b>Early attempts</b> p95 ${escapeHtml(formatMs(cold))} vs later ${escapeHtml(formatMs(warm))}</span>`);
   }
   const topEp = (report.errors?.endpoints ?? []).find((e) => e.failures > 0);
   if (topEp) {

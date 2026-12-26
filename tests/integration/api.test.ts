@@ -27,7 +27,7 @@ describe('LoadParty API E2E (embedded probe)', () => {
       probeLocal: true,
       probeRegion: 'eu',
       probeName: 'api-test-probe',
-      egressSources: ['127.0.0.1', '::1'],
+      egressSources: ['127.0.0.1'],
       demoEnabled: true,
       demoVisitors: 6,
       demoHoldSeconds: 8,
@@ -135,7 +135,8 @@ describe('LoadParty API E2E (embedded probe)', () => {
     // Public toggle + delete.
     const pub = await jsonFetch(base, `/api/runs/${created.data.run.id}`, { cookie, method: 'PATCH', body: { visibility: 'public' } });
     expect(pub.status).toBe(200);
-    const anon2 = await fetch(`${base}/r/${detail.run.slug}`);
+    expect((await fetch(`${base}/r/${detail.run.slug}`)).status).toBe(404);
+    const anon2 = await fetch(`${base}/r/${pub.data.run.slug}`);
     expect(anon2.status).toBe(200);
     // API token works for reading runs.
     const tok = await jsonFetch(base, '/api/tokens', { cookie, body: { name: 'ci' } });
@@ -152,6 +153,7 @@ describe('LoadParty API E2E (embedded probe)', () => {
     const userId = me.data.user.id;
     for (let i = 0; i < 2; i++) {
       const id = `run_seed_${i}`;
+      server.db.prepare("INSERT INTO usage_ledger VALUES(?,?,?,'consumed')").run(id,userId,Date.now());
       const now = Date.now();
       server.db.prepare(
         `INSERT INTO runs(id, user_id, slug, url, host, profile, mode, status, visibility, is_demo, sandbox, plan_json, regions_json, created_at, finished_at, deadline_at)
@@ -238,7 +240,7 @@ describe('scheduler + probe protocol (fake probe)', () => {
     const progress = await jsonFetch(base, `/api/probes/jobs/${job.jobId}/progress`, { method: 'POST', headers: probeHeaders, body: { t: 1, active: 6, rps: 12, p95TtfbMs: 180, errorRate: 0, sessions: 6, requests: 30 } });
     expect(progress.status).toBe(200);
     expect(progress.data.abort).toBe(false);
-    const complete = await jsonFetch(base, `/api/probes/jobs/${job.jobId}/complete`, { method: 'POST', headers: probeHeaders, body: { result: fakeResult(job), status: 'completed' } });
+    const complete = await jsonFetch(base, `/api/probes/jobs/${job.jobId}/complete`, { method: 'POST', headers: probeHeaders, body: { result: {...fakeResult(job),probeId:probeHeaders['x-probe-id']}, status: 'completed' } });
     expect(complete.status).toBe(200);
     const detail = await waitForRun(base, created.data.run.id, { cookie, timeoutMs: 20_000 });
     expect(detail.run.status).toBe('completed');
@@ -256,7 +258,7 @@ describe('scheduler + probe protocol (fake probe)', () => {
     expect(abort.status).toBe(200);
     const check = await jsonFetch(base, `/api/probes/jobs/${job.jobId}/abort-check`, { method: 'POST', headers: probeHeaders, body: {} });
     expect(check.data.abort).toBe(true);
-    const complete = await jsonFetch(base, `/api/probes/jobs/${job.jobId}/complete`, { method: 'POST', headers: probeHeaders, body: { result: fakeResult(job, { aborted: true, count: 1 }), status: 'aborted' } });
+    const complete = await jsonFetch(base, `/api/probes/jobs/${job.jobId}/complete`, { method: 'POST', headers: probeHeaders, body: { result: {...fakeResult(job, { aborted: true, count: 1 }),probeId:probeHeaders['x-probe-id']}, status: 'aborted' } });
     expect(complete.status).toBe(200);
     const detail = await waitForRun(base, created.data.run.id, { cookie, timeoutMs: 20_000 });
     expect(detail.run.status).toBe('aborted');

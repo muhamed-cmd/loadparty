@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { nextPoll } from '../lib/review';
+import { useEffect, useMemo, useState } from 'react';
 import type { RunDetailResponse, RunProgress, RunStatus } from '@core/types';
 import { ArrowLeft, ArrowRight, Stop, Trend } from '../components/Icons';
 import { useToast } from '../components/Toast';
@@ -27,49 +28,50 @@ export default function LiveRun({ id }: { id: string }) {
   const [status, setStatus] = useState<number | null>(null);
   const [abortOpen, setAbortOpen] = useState(false);
   const [aborting, setAborting] = useState(false);
-  const abortControllerRef = useRef<AbortController | null>(null);
-
-  const load = useCallback(
-    async (signal?: AbortSignal) => {
+  const [retry, setRetry] = useState(0);
+  const [checked, setChecked] = useState('');
+  const [stopRequested, setStopRequested] = useState(false);
+  const reload = () => setRetry((n) => n + 1);
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let failures = 0;
+    let ctrl: AbortController;
+    async function loop() {
+      ctrl = new AbortController();
+      const timeout = setTimeout(() => ctrl.abort(), 15000);
       try {
-        const res = await api.run(id, signal);
+        const res = await api.run(id, ctrl.signal);
+        if (cancelled) return;
+        if (res.run?.id !== id) throw new Error('Unexpected run identifier.');
+        failures = 0;
         setData(res);
         setError(null);
         setStatus(null);
-        return res.run.status;
-      } catch (err) {
-        if (err instanceof ApiError && err.code === 'aborted') return null;
-        const e = err instanceof ApiError ? err : null;
-        setStatus(e?.status ?? 0);
-        setError(err instanceof Error ? err.message : 'Failed to load the run');
-        return null;
-      }
-    },
-    [id],
-  );
-
-  useEffect(() => {
-    let cancelled = false;
-    let timer: number | null = null;
-
-    const loop = async () => {
-      abortControllerRef.current?.abort();
-      const ctrl = new AbortController();
-      abortControllerRef.current = ctrl;
-      const s = await load(ctrl.signal);
-      if (cancelled) return;
-      if (!s || ACTIVE.includes(s)) {
-        timer = window.setTimeout(() => void loop(), 1200);
-      }
-    };
-
+        setChecked(new Date().toLocaleTimeString());
+        if (ACTIVE.includes(res.run.status)) timer = setTimeout(loop, 1500);
+      } catch (e) {
+        if (cancelled) return;
+        const code = e instanceof ApiError ? e.status : 0;
+        const delay = nextPoll(code, ++failures);
+        setData(null);
+        setAbortOpen(false);
+        setStatus(code);
+        setError(delay ? 'Connection interrupted. Checking again in ' + Math.ceil(delay/1000) + ' seconds.' :
+          code === 404 || code === 403 ? 'This run is unavailable or your access has changed.' : 'Cannot confirm access. Please retry.');
+        if (delay) timer = setTimeout(loop, delay);
+      } finally { clearTimeout(timeout); }
+    }
     void loop();
+    const recheck = () => { setData(null); reload(); };
+    window.addEventListener('focus', recheck);
     return () => {
       cancelled = true;
-      if (timer != null) window.clearTimeout(timer);
-      abortControllerRef.current?.abort();
+      ctrl?.abort();
+      clearTimeout(timer);
+      window.removeEventListener('focus', recheck);
     };
-  }, [load]);
+  }, [id, retry]);
 
   const run = data?.run;
   const progress = run?.progress ?? null;
@@ -95,8 +97,9 @@ export default function LiveRun({ id }: { id: string }) {
     try {
       await api.abortRun(id);
       setAbortOpen(false);
-      toast('Abort requested — finishing current sessions…', 'info');
-      await load();
+      toast('Stop requested. Waiting for confirmation.', 'info');
+      setStopRequested(true);
+      reload();
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Failed to abort', 'error');
     } finally {
@@ -123,7 +126,7 @@ export default function LiveRun({ id }: { id: string }) {
                   Sign in
                 </Button>
               ) : null}
-              <Button variant="secondary" size="md" onClick={() => void load()}>
+              <Button variant="secondary" size="md" onClick={reload}>
                 Retry
               </Button>
               <Button to={user ? '/app' : '/'} variant="ghost" size="md">
@@ -171,13 +174,14 @@ export default function LiveRun({ id }: { id: string }) {
               {run.sandbox ? <Pill tone="neutral">Sandbox</Pill> : null}
             </div>
           </div>
+          <div role="status">{checked && <>Last checked {checked}</>} {stopRequested && !done && '· Stop pending'}</div>
           <div className="run-header-actions">
             {done && reportHref ? (
               <a href={reportHref} className="btn btn-primary btn-md">
                 View full report <ArrowRight size={15} />
               </a>
             ) : null}
-            {!done && !run.isDemo ? (
+            {!done && !stopRequested && !run.isDemo ? (
               <Button variant="danger" size="md" icon={<Stop size={15} />} onClick={() => setAbortOpen(true)}>
                 Abort run
               </Button>
@@ -188,7 +192,7 @@ export default function LiveRun({ id }: { id: string }) {
         <div className="run-grid">
           <div className="run-metrics">
             <Metric
-              label="Active visitors"
+              label={done ? "Last active count" : "Active visitors"}
               value={formatNumber(progress?.active)}
               sub={progress ? `peak ${formatNumber(peakActive)} in this run` : 'waiting…'}
             />
@@ -215,7 +219,7 @@ export default function LiveRun({ id }: { id: string }) {
             <div className="card-head">
               <div className="card-head-copy">
                 <p className="section-kicker">Load curve</p>
-                <h2 className="card-title">Live</h2>
+                <h2 className="card-title">{done ? "Recorded observations" : "Live"}</h2>
                 <p className="card-sub">
                   {progress
                     ? `Elapsed ${formatSeconds(progress.t * 1000)} · active vs. p95 TTFB`
@@ -248,10 +252,10 @@ export default function LiveRun({ id }: { id: string }) {
             </ol>
 
             {done ? (
-              <div className={`run-banner run-banner-${run.status}`}>
+              <div role="status" className={`run-banner run-banner-${run.status}`}>
                 {run.status === 'completed' ? (
                   <>
-                    <strong>Test complete.</strong> The full report is ready.
+                    <strong>Test complete.</strong> {reportHref ? 'The report is ready.' : 'No report is available.'}
                   </>
                 ) : run.status === 'failed' ? (
                   <>
@@ -259,7 +263,7 @@ export default function LiveRun({ id }: { id: string }) {
                   </>
                 ) : (
                   <>
-                    <strong>Run aborted.</strong> {run.abortReason || 'Stopped at your request.'}
+                    <strong>Run aborted.</strong> {run.abortReason || 'Stopped.'} {reportHref ? 'A partial report is available.' : 'No report was produced.'}
                   </>
                 )}
                 {reportHref ? (
@@ -340,8 +344,7 @@ export default function LiveRun({ id }: { id: string }) {
         }
       >
         <p>
-          LoadParty will stop sending new visitors and finish the sessions already in flight, then
-          mark the run aborted. You can still open the partial report.
+          Request a stop. A partial report is only available if the probe collected enough data. A queued test may stop before collecting any results.
         </p>
       </Modal>
     </div>
@@ -369,90 +372,40 @@ function Metric({
 }
 
 function LiveChart({ history, progress }: { history: RunProgress[]; progress: RunProgress | null }) {
-  const areaGradId = useId();
-  const rawPoints = useMemo(() => {
-    if (history.length) return history;
-    if (progress) return [progress];
-    return [];
-  }, [history, progress]);
-
-  if (rawPoints.length === 0) {
-    return (
-      <div className="chart-empty">
-        <Trend size={18} />
-        <span>Waiting for the first visitors to arrive…</span>
-      </div>
-    );
-  }
-
-  const points =
-    rawPoints.length === 1
-      ? [{ ...rawPoints[0]!, t: Math.max(0, rawPoints[0]!.t - 1), active: 0 }, rawPoints[0]!]
-      : rawPoints;
-
-  const W = 600;
-  const H = 200;
-  const L = 40;
-  const R = 44;
-  const T = 16;
-  const B = 26;
-  const iw = W - L - R;
-  const ih = H - T - B;
-
-  const minT = points[0]!.t;
-  const maxT = Math.max(minT + 1, points.reduce((m, p) => Math.max(m, p.t), 1));
-  const maxActive = Math.max(1, points.reduce((m, p) => Math.max(m, p.active), 1));
-  const p95s = points.map((p) => p.p95TtfbMs).filter((v): v is number => v != null && Number.isFinite(v));
-  const maxP95 = Math.max(1, p95s.reduce((m, v) => Math.max(m, v), 1)) * 1.15;
-
-  const x = (t: number) => L + ((t - minT) / Math.max(1, maxT - minT)) * iw;
-  const yA = (v: number) => T + ih - (v / maxActive) * ih;
-  const yP = (v: number) => T + ih - (v / maxP95) * ih;
-
-  const firstX = x(points[0]!.t);
-  const lastX = x(points[points.length - 1]!.t);
-  const area =
-    `M ${firstX} ${yA(0)} ` +
-    points.map((p) => `L ${x(p.t)} ${yA(p.active)}`).join(' ') +
-    ` L ${lastX} ${yA(0)} Z`;
-  const activeLine = points.map((p, i) => `${i ? 'L' : 'M'} ${x(p.t)} ${yA(p.active)}`).join(' ');
-  const p95Line = points
-    .filter((p) => p.p95TtfbMs != null)
-    .map((p, i) => `${i ? 'L' : 'M'} ${x(p.t)} ${yP(p.p95TtfbMs!)}`)
-    .join(' ');
-
-  return (
-    <div className="chart-wrap">
-      <svg
-        className="chart"
-        viewBox={`0 0 ${W} ${H}`}
-        preserveAspectRatio="none"
-        role="img"
-        aria-label="Active visitors and p95 TTFB over time"
-      >
-        <defs>
-          <linearGradient id={areaGradId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stopColor="#8f83ff" stopOpacity="0.35" />
-            <stop offset="1" stopColor="#8f83ff" stopOpacity="0.03" />
-          </linearGradient>
-        </defs>
-        {[0, 0.25, 0.5, 0.75, 1].map((f) => (
-          <line key={f} x1={L} x2={W - R} y1={T + ih * f} y2={T + ih * f} stroke="#eef0f5" strokeWidth="1" />
-        ))}
-        <path d={area} fill={`url(#${areaGradId})`} />
-        <path d={activeLine} fill="none" stroke="#a79dff" strokeWidth="2" />
-        {p95Line ? <path d={p95Line} fill="none" stroke="#6254f5" strokeWidth="2.5" strokeLinecap="round" /> : null}
+  const points = history.length ? history : progress ? [progress] : [];
+  if (!points.length) return <p className="chart-empty">No measurements yet.</p>;
+  const start = points[0]!.t;
+  const end = Math.max(start + 1, ...points.map(p => p.t));
+  const graph = (label: string, value: (p: RunProgress) => number | null, colour: string) => {
+    const ceiling = Math.max(1, Math.ceil(Math.max(...points.map(p => value(p) ?? 0))));
+    const x = (p: RunProgress) => 12 + (p.t-start)/(end-start)*576;
+    const y = (v: number) => 88 - v / ceiling * 80;
+    return <div>
+      <strong>{label} · 0 to {ceiling}</strong>
+      <svg viewBox="0 0 600 96" width="100%" aria-hidden="true">
+        {[8,48,88].map(v => <line key={v} x1={12} x2={588} y1={v} y2={v} stroke="#d0d5df"/>)}
+        {points.map((point,i) => {
+          const previous = points[i-1];
+          const v = value(point);
+          if (v == null) return null;
+          const before = previous && value(previous);
+          return <g key={i}>
+            {before != null && previous && point.t-previous.t <= 2 && <line x1={x(previous)} x2={x(point)} y1={y(before)} y2={y(v)} stroke={colour} strokeWidth={2}/>}
+            <circle cx={x(point)} cy={y(v)} r={2.25} fill={colour}/>
+          </g>;
+        })}
       </svg>
-      <div className="chart-legend">
-        <span>
-          <i style={{ background: '#a79dff' }} />
-          Active visitors
-        </span>
-        <span>
-          <i style={{ background: '#6254f5' }} />
-          p95 TTFB
-        </span>
-      </div>
-    </div>
-  );
+      <div style={{display:'flex', justifyContent:'space-between'}}><span>{start}s</span><span>{end}s</span></div>
+    </div>;
+  };
+  return <div className="chart-wrap">
+    {graph('Active visitors', p => p.active, '#5141c7')}
+    {graph('p95 TTFB (ms)', p => p.p95TtfbMs, '#915300')}
+    <details><summary>View recorded samples</summary>
+      <div className="table-wrap"><table className="compare-table">
+        <thead><tr><th>Elapsed (s)</th><th>Visitors</th><th>p95 TTFB (ms)</th></tr></thead>
+        <tbody>{points.map((p,i) => <tr key={i}><td>{p.t}</td><td>{p.active}</td><td>{p.p95TtfbMs ?? 'Unavailable'}</td></tr>)}</tbody>
+      </table></div>
+    </details>
+  </div>;
 }

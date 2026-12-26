@@ -1,48 +1,70 @@
 name: CI
-
 on:
   push:
     branches: [main]
   pull_request:
-
 permissions:
   contents: read
-
 jobs:
   verify:
-    name: Typecheck, Test, Build & E2E
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          node-version: 24
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Install Playwright Chromium
-        run: pnpm exec playwright install --with-deps chromium
-
-      - name: Typecheck
-        run: pnpm run typecheck
-
-      - name: Unit, Engine, Report & Integration Tests
-        run: pnpm run test
-
-      - name: Build Web + Server + Probe + CLI
-        run: pnpm run build
-
-      - name: Browser E2E Suite
-        run: pnpm run test:e2e
-
-      - name: Action + CLI + Remote Probe Suite
-        run: pnpm run test:integrations
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .nvmrc
+      - name: Install pinned pnpm
+        run: |
+          npm install -g "$(node -p 'require("./package.json").packageManager')"
+          pnpm --version
+          pnpm install --frozen-lockfile
+      - run: pnpm run typecheck
+      - run: pnpm run test:delivery
+      - run: pnpm run build
+      - name: Pack and verify installed CLI outside checkout
+        run: |
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          sha256sum loadparty-*.tgz
+          mkdir consumer && cd consumer
+          npm install --ignore-scripts --no-audit --no-fund ../loadparty-*.tgz
+          node_modules/.bin/loadparty --version
+          node --require "$GITHUB_WORKSPACE/tests/ops/serve-check.cjs" node_modules/loadparty/dist/cli.js serve
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm run test
+      - run: pnpm run test:e2e
+      - run: pnpm run test:integrations
+      - name: Start clean synthetic Action receiver
+        run: |
+          node tests/ops/action-receiver.mjs &
+          echo "RECEIVER_PID=$!" >> "$GITHUB_ENV"
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:4597/health
+      - uses: ./action
+        id: pass
+        with:
+          api_url: http://127.0.0.1:4597
+          api_key: synthetic-fixture-only
+          url: https://fixture.invalid/
+          budget_lcp_mobile: 2500
+      - uses: ./action
+        id: expected_failure
+        continue-on-error: true
+        with:
+          api_url: http://127.0.0.1:4597
+          api_key: synthetic-fixture-only
+          url: https://fixture.invalid/
+          budget_lcp_mobile: 10
+      - name: Check action output and negative gate
+        env:
+          POSITIVE: ${{ steps.pass.outputs.gate_passed }}
+          NEGATIVE: ${{ steps.expected_failure.outputs.gate_passed }}
+          OUTCOME: ${{ steps.expected_failure.outcome }}
+        run: test "$POSITIVE" = true && test "$NEGATIVE" = false && test "$OUTCOME" = failure
+      - name: Stop synthetic receiver
+        if: always() && env.RECEIVER_PID != ''
+        run: kill "$RECEIVER_PID"

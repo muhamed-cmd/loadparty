@@ -11,11 +11,13 @@
  * no quota). target mode runs against SOAK_TARGET_URL (must be added + verified).
  *
  * Auth: SOAK_API_KEY (Bearer) or SOAK_OWNER_EMAIL + SOAK_DEV_AUTH_CODE (login).
- * Exits 0 after SOAK_DAYS (or SOAK_DURATION_SECONDS in smoke tests).
+ * Exits 0 only when the independent acceptance policy passes.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, statfsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import os from 'node:os';
+import {randomUUID} from 'node:crypto';
+import {minimumSessions,accept,checkController} from './soak-policy.mjs';
 
 const env = process.env;
 const num = (key, fallback) => {
@@ -83,6 +85,7 @@ if (!cfg.apiKey && (!cfg.ownerEmail || !cfg.devAuthCode)) {
   process.exit(2);
 }
 
+if(cfg.targetUrl && (/[?#]/.test(cfg.targetUrl) || new URL(cfg.targetUrl).username || new URL(cfg.targetUrl).password)) throw Error('Use a clean fixture URL');
 const paths = {
   jsonl: join(cfg.stateDir, 'soak.jsonl'),
   summaryJson: join(cfg.stateDir, 'soak-summary.json'),
@@ -98,6 +101,7 @@ process.on('SIGINT', () => { stopping = true; });
 
 // ---- persistence / state ----------------------------------------------------
 const records = [];
+const previousWindow=existsSync(paths.start) || existsSync(paths.jsonl) || existsSync(paths.summaryJson);
 const alertsLog = [];
 const startedAt = (() => {
   if (cfg.durationSeconds > 0) {
@@ -127,7 +131,13 @@ const endAt = cfg.durationSeconds > 0
     ? startedAt + cfg.days * 86400 * 1000
     : Infinity;
 
-const health = { checks: 0, failures: 0, lastOkAt: null, lastFailAt: null, lastLatencyMs: null };
+let prior;
+if(existsSync(paths.summaryJson)) prior=JSON.parse(readFileSync(paths.summaryJson,'utf8'));
+if(prior?.startedAt!==iso(startedAt)) prior=null;
+const restarts=previousWindow ? (prior?.restarts??0)+1 : 0;
+let deliveryErrors=prior?.deliveryErrors??0;
+let sent=prior?.alertsSent??0;
+const health = prior?.health ?? { checks: 0, failures: 0, lastOkAt: null, lastFailAt: null, lastLatencyMs: null };
 
 // ---- auth -------------------------------------------------------------------
 let auth = null; // { authorization } | { cookie }
@@ -136,7 +146,7 @@ let authAttempts = 0;
 async function login() {
   if (cfg.apiKey) return { authorization: `Bearer ${cfg.apiKey}` };
   const res = await fetch(`${cfg.apiUrl}/api/auth/dev`, {
-    method: 'POST',
+    method: 'POST', redirect:'error',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ email: cfg.ownerEmail, name: 'Soak Harness', code: cfg.devAuthCode }),
     signal: AbortSignal.timeout(15_000),
@@ -163,11 +173,11 @@ function authHeaders(extra = {}) {
 async function apiFetch(path, options = {}, { allowRelogin = true } = {}) {
   await ensureAuth();
   const headers = authHeaders({ ...(options.body ? { 'content-type': 'application/json' } : {}), ...(options.headers || {}) });
-  let res = await fetch(`${cfg.apiUrl}${path}`, { ...options, headers, signal: AbortSignal.timeout(options.timeoutMs || 30_000) });
+  let res = await fetch(`${cfg.apiUrl}${path}`, { ...options, redirect:'error', headers, signal: AbortSignal.timeout(options.timeoutMs || 30_000) });
   if (res.status === 401 && allowRelogin && !cfg.apiKey) {
     await ensureAuth(true);
     const retryHeaders = authHeaders({ ...(options.body ? { 'content-type': 'application/json' } : {}), ...(options.headers || {}) });
-    res = await fetch(`${cfg.apiUrl}${path}`, { ...options, headers: retryHeaders, signal: AbortSignal.timeout(options.timeoutMs || 30_000) });
+    res = await fetch(`${cfg.apiUrl}${path}`, { ...options, redirect:'error', headers: retryHeaders, signal: AbortSignal.timeout(options.timeoutMs || 30_000) });
   }
   return res;
 }
@@ -189,11 +199,15 @@ async function notify(kind, message) {
     try { u = new URL(cfg.alertUrl); } catch { u = null; }
     const isNtfy = !!u && /(^|\.)ntfy\.sh$/i.test(u.hostname);
     if (isNtfy) {
-      await fetch(cfg.alertUrl, { method: 'POST', headers: { Title: 'LoadParty soak alert', Priority: 'high', Tags: 'warning' }, body: `${kind}: ${message}`.slice(0, 3900), signal: AbortSignal.timeout(10_000) });
+      const response=await fetch(cfg.alertUrl, { method: 'POST', redirect:'error', headers: { Title: 'LoadParty soak alert', Priority: 'high', Tags: 'warning' }, body: `${kind}: ${message}`.slice(0, 3900), signal: AbortSignal.timeout(10_000) });
+      if(!response.ok) throw Error("Delivery failed");
     } else {
-      await fetch(cfg.alertUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: `LoadParty soak alert — ${kind}: ${message}`.slice(0, 3900), kind, source: 'loadparty-soak' }), signal: AbortSignal.timeout(10_000) });
+      const response=await fetch(cfg.alertUrl, { method: 'POST', redirect:'error', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: `LoadParty soak alert — ${kind}: ${message}`.slice(0, 3900), kind, source: 'loadparty-soak' }), signal: AbortSignal.timeout(10_000) });
+      if(!response.ok) throw Error("Delivery failed");
     }
+    sent++;
   } catch (err) {
+    deliveryErrors++;
     console.error(`[soak] alert webhook failed: ${err?.message || err}`);
   }
 }
@@ -205,8 +219,10 @@ async function heartbeat() {
   if (now - lastHeartbeatAt < cfg.heartbeatEverySec * 1000) return;
   lastHeartbeatAt = now;
   try {
-    await fetch(cfg.heartbeatUrl, { method: 'POST', body: 'ok', signal: AbortSignal.timeout(10_000) });
+    const response=await fetch(cfg.heartbeatUrl, { method: 'POST', redirect:'error', body: 'ok', signal: AbortSignal.timeout(10_000) });
+      if(!response.ok) throw Error("Delivery failed");
   } catch (err) {
+    deliveryErrors++;
     console.error(`[soak] heartbeat ping failed: ${err?.message || err}`);
   }
 }
@@ -247,10 +263,9 @@ async function checkHealth() {
   const t = Date.now();
   health.checks++;
   try {
-    const res = await fetch(`${cfg.apiUrl}/api/health`, { signal: AbortSignal.timeout(8_000) });
+    await checkController(cfg.apiUrl);
     const ms = Date.now() - t;
     health.lastLatencyMs = ms;
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     health.lastOkAt = iso();
     return { ok: true, ms };
   } catch (err) {
@@ -270,8 +285,10 @@ async function createRun(kind, spec) {
     ? Math.min(5_000, Math.max(1_000, num('SOAK_BUSY_RETRY_MS', 2_000)))
     : Math.max(5_000, num('SOAK_BUSY_RETRY_MS', 30_000));
   let lastError = '';
+  const headers={'Idempotency-Key':randomUUID()};
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const res = await apiFetch(path, { method: 'POST', body: JSON.stringify(payload) });
+    await checkController(cfg.apiUrl,true);
+    const res = await apiFetch(path, { method: 'POST', headers, body: JSON.stringify(payload) });
     const text = await res.text();
     const body = readJsonSafe(text);
     if (res.ok && body?.run?.id) return body.run;
@@ -313,8 +330,11 @@ async function runOne(kind, spec) {
   const r = detail.run;
   const report = detail.report;
   const s = report?.summary;
-  const minSessions = Math.max(1, Math.floor(spec.visitors * cfg.sessionThreshold));
-  const ok = r.status === 'completed' && !!report && (s?.sessions ?? 0) >= minSessions && (s?.requests ?? 0) > 0;
+  const minSessions = minimumSessions(spec.visitors, cfg.sessionThreshold);
+  const ok = r.status === 'completed' && r.id===run.id && report?.run?.id===run.id &&
+    report.run.status==='completed' && !report.run.aborted && s?.coverage?.complete===true &&
+    s.visitorsRequested===spec.visitors && s.coverage.browserCompleted>=minSessions &&
+    (s.sessions ?? 0) >= minSessions && (s.requests ?? 0) > 0;
   const record = {
     ts: iso(),
     kind,
@@ -375,6 +395,7 @@ function buildSummary(status = 'running') {
   const ok = runs.filter((r) => r.ok).length;
   return {
     harness: 'loadparty-soak',
+    build: process.env.LOADPARTY_BUILD_SHA256 || null,
     version: 1,
     mode: cfg.mode,
     target: cfg.mode === 'target' ? cfg.targetUrl : 'built-in demo-site',
@@ -392,7 +413,13 @@ function buildSummary(status = 'running') {
     totals: { runs: total, ok, failed: total - ok, passRate: total ? Number((ok / total).toFixed(4)) : null },
     byKind,
     health: { ...health },
-    alertsSent: alertsLog.length,
+    alertsSent: sent, restarts, deliveryErrors,
+    expected: {
+      health: Math.ceil((Math.min(endAt,Date.now())-startedAt)/(cfg.healthEverySec*1000)),
+      small: Math.ceil((Math.min(endAt,Date.now())-startedAt)/(cfg.small.everyMin*60000)),
+      medium: cfg.medium.everyHours>0 ? Math.max(0,Math.ceil((Math.min(endAt,Date.now())-startedAt-cfg.medium.everyMin*60000)/(cfg.medium.everyHours*3600000))) : 0,
+      heavy: cfg.heavy.enabled && cfg.heavy.everyHours>0 ? Math.max(0,Math.ceil((Math.min(endAt,Date.now())-startedAt-cfg.heavy.firstMin*60000)/(cfg.heavy.everyHours*3600000))) : 0
+    },
     failures,
     lastRun: runs[runs.length - 1] ?? null,
   };
@@ -472,7 +499,7 @@ async function main() {
   const lastSmall = lastTsOf('small');
   const lastMedium = lastTsOf('medium');
   const lastHeavy = lastTsOf('heavy');
-  let nextHealth = t0;
+
   let nextSmall = lastSmall != null ? Math.max(t0, lastSmall + cfg.small.everyMin * 60_000) : t0;
   let nextMedium = cfg.medium.everyHours > 0
     ? (lastMedium != null
@@ -486,16 +513,20 @@ async function main() {
     : Infinity;
   let finalStatus = 'complete';
 
-  while (!stopping && Date.now() < endAt) {
-    // Health check.
-    if (Date.now() >= nextHealth) {
-      const h = await checkHealth();
-      if (!h.ok) await notify('health', `health check failed: ${h.error}`);
+  let healthTask;
+  const pulse=()=>{
+    if(healthTask || stopping || Date.now()>=endAt) return;
+    healthTask=(async()=>{
+      const h=await checkHealth();
+      if(!h.ok) await notify('health','Controller liveness failed');
       else await heartbeat();
-      nextHealth = Date.now() + cfg.healthEverySec * 1000;
-    }
-    if (stopping || Date.now() >= endAt) break;
-
+      writeSummary('running');
+    })().catch(()=>{deliveryErrors++;}).finally(()=>{healthTask=null;});
+  };
+  writeSummary('running');
+  pulse();
+  const monitor=setInterval(pulse,cfg.healthEverySec*1000);
+  while (!stopping && Date.now() < endAt) {
     // Pick the highest-priority due run (heavy > medium > small), one at a time.
     const now = Date.now();
     let kind = null;
@@ -520,29 +551,28 @@ async function main() {
       console.log(`[soak] ${iso()} ${kind.padEnd(6)} ${summary}`);
       if (record.ok) await heartbeat();
       else await notify(`run-${kind}`, `run ${record.runId ?? '(not created)'} failed: ${record.failureReason || record.error || record.status}`);
-      const now2 = Date.now();
-      if (kind === 'small') nextSmall = now2 + cfg.small.everyMin * 60_000;
-      else if (kind === 'medium') {
-        nextMedium = now2 + cfg.medium.everyHours * 3_600_000;
-        if (nextSmall < now2) nextSmall = now2 + 60_000;
-      } else {
-        nextHeavy = now2 + cfg.heavy.everyHours * 3_600_000;
-        if (nextSmall < now2) nextSmall = now2 + 60_000;
-      }
+
+      // Skip missed slots instead of creating a catch-up burst. The gate rejects missing samples.
+      const advance=(previous,interval)=>previous+(1+Math.floor((Date.now()-previous)/interval))*interval;
+      if (kind === 'small') nextSmall = advance(nextSmall,cfg.small.everyMin * 60_000);
+      else if (kind === 'medium') nextMedium = advance(nextMedium,cfg.medium.everyHours * 3_600_000);
+      else nextHeavy = advance(nextHeavy,cfg.heavy.everyHours * 3_600_000);
       continue;
     }
 
-    const next = Math.min(nextHealth, nextSmall, nextMedium, nextHeavy, endAt);
+    const next = Math.min(nextSmall, nextMedium, nextHeavy, endAt);
     const wait = Math.max(250, Math.min(5_000, next - Date.now()));
     await sleep(wait);
   }
 
+  clearInterval(monitor);
+  await healthTask;
   if (stopping && Date.now() < endAt) finalStatus = 'stopped';
   const summary = writeSummary(finalStatus);
   console.log(`[soak] done — status=${finalStatus} runs=${summary.totals.runs} ok=${summary.totals.ok} failed=${summary.totals.failed} healthFailures=${summary.health.failures}`);
   console.log(`[soak] summary: ${paths.summaryJson}`);
   console.log(`[soak] summary md: ${paths.summaryMd}`);
-  process.exit(finalStatus === 'failed' ? 1 : 0);
+  process.exit(accept(summary).accepted ? 0 : 1);
 }
 
 process.on('unhandledRejection', (err) => {

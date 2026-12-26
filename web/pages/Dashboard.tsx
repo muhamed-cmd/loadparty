@@ -6,7 +6,7 @@ import { useToast } from '../components/Toast';
 import { Button, LoadingBlock } from '../components/ui';
 import { api } from '../lib/api';
 import { useAuth } from '../lib/auth';
-import { planFor } from '../lib/plans';
+import { safeDestination, takeReturn } from '../lib/review';
 import { Link, useRouter } from '../lib/router';
 import { useMeta } from '../lib/useMeta';
 import Domains from './dashboard/Domains';
@@ -20,7 +20,6 @@ function parseTab(path: string): Tab {
   const params = new URLSearchParams(path.split('?')[1] ?? '');
   const t = params.get('tab');
   if (t === 'runs' || t === 'domains' || t === 'tokens') return t;
-  if (params.get('domain')) return 'domains';
   return 'new';
 }
 
@@ -34,12 +33,9 @@ const TABS: { id: Tab; label: string; icon: ReactNode }[] = [
 export default function Dashboard() {
   const { user, usage, loading: authLoading, logout, refresh: refreshAuth } = useAuth();
   const { navigate, replace, path } = useRouter();
-  const { meta } = useMeta();
+  const { meta, error: settingsError, reload } = useMeta();
   const { toast } = useToast();
-  const [domainPrefill, setDomainPrefill] = useState<string>(() => {
-    const params = new URLSearchParams(path.split('?')[1] ?? '');
-    return params.get('domain') ?? '';
-  });
+  const [domainPrefill, setDomainPrefill] = useState('');
   const [domains, setDomains] = useState<DomainPublic[]>([]);
   const [domainsLoading, setDomainsLoading] = useState(true);
 
@@ -64,8 +60,12 @@ export default function Dashboard() {
 
   // Auth gate: redirect logged-out visitors using replace so Back does not loop.
   useEffect(() => {
-    if (!authLoading && !user) replace('/login?next=/app');
-  }, [authLoading, user, replace]);
+    if (authLoading) return;
+    if (!user) { replace('/login?next=' + encodeURIComponent(safeDestination(path))); return; }
+    const resume = takeReturn();
+    if (resume && resume !== path) replace(resume);
+    else if (safeDestination(path) !== path) replace(safeDestination(path));
+  }, [authLoading, user, replace, path]);
 
   if (authLoading || !user) {
     return (
@@ -77,9 +77,14 @@ export default function Dashboard() {
     );
   }
 
-  const plan = planFor(user.plan, meta);
-  const showDomainsTab = Boolean(meta?.quickTest?.requireDomainVerification);
-  const visibleTabs = showDomainsTab ? TABS : TABS.filter((t) => t.id !== 'domains');
+  const plan = meta?.plans.find(p => p.name === user.plan);
+  if (!meta || !plan) return <main className="app-main">
+    {settingsError || (meta ? 'Unknown account limits.' : 'Checking service settings…')}
+    <Button onClick={() => void reload()}>Retry</Button>
+    <Button to="/">Home</Button>
+    <Button onClick={() => void logout()}>Sign out</Button>
+  </main>;
+  const visibleTabs = TABS;
 
   return (
     <div className="page page-app">
@@ -102,7 +107,7 @@ export default function Dashboard() {
               </button>
             ))}
             <Link to="/pricing" className="app-nav-item app-nav-link">
-              Pricing
+              Capabilities
             </Link>
           </nav>
           <div className="app-user">
@@ -139,12 +144,15 @@ export default function Dashboard() {
           <NewTest
             meta={meta}
             domains={domains}
-            refreshDomains={refreshDomains}
+            key={user.id}
+            userId={user.id}
+            onVerify={(origin) => { setDomainPrefill(origin); selectTab('domains'); }}
+            reload={reload}
             refreshAuth={async () => { await refreshAuth(); }}
             plan={plan}
           />
         ) : null}
-        {tab === 'runs' ? <Runs refreshAuth={async () => { await refreshAuth(); }} /> : null}
+        {tab === 'runs' ? <Runs key={path} canPublish={!meta.auth.privateMode} refreshAuth={async () => { await refreshAuth(); }} /> : null}
         {tab === 'domains' ? (
           <Domains
             domains={domains}

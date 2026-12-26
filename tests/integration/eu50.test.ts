@@ -1,224 +1,124 @@
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { JobSpec, MetaResponse, QuickPresetPublic, TestRunPublic } from '../../src/core/types.js';
-import { activeProbes } from '../../src/server/scheduler.js';
-import { startServer, type RunningServer } from '../../src/server/index.js';
-import { fakeGce, type FakeGce } from '../helpers/fake-gce.js';
-import { startFixtureTarget, type FixtureTarget } from './fixture.js';
-import { cookieFrom, fakeResult, jsonFetch, sleep, waitForRun } from './helpers.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { JobSpec, QuickPresetPublic } from '../../src/core/types.js';
+import { createApp } from '../../src/server/app.js';
+import { loadConfig, validatePrivateConfig } from '../../src/server/config.js';
+import { openDb } from '../../src/server/db.js';
+import { fakeResult } from './helpers.js';
 
-async function registerProbe(base: string, name: string, region: string, maxBrowsers: number) {
-  const reg = await jsonFetch(base, '/api/probes/register', {
-    headers: { 'x-probe-join-token': 'eu50-join' },
-    body: { name, region, ipv4: '127.0.0.1', maxBrowsers },
-  });
-  expect(reg.status).toBe(201);
-  return { 'x-probe-id': reg.data.probeId as string, 'x-probe-secret': reg.data.secret as string };
-}
-
-async function claim(base: string, headers: Record<string, string>): Promise<JobSpec> {
-  for (let i = 0; i < 40; i++) {
-    const r = await jsonFetch<{ job: JobSpec | null }>(base, '/api/probes/claim', { method: 'POST', headers, body: {} });
-    if (r.data.job) return r.data.job;
-    await sleep(200);
-  }
-  throw new Error('No job assigned');
-}
-
-async function preset(base: string): Promise<QuickPresetPublic | undefined> {
-  const m = await jsonFetch<MetaResponse>(base, '/api/meta');
-  return m.data.quickTest?.presets?.find((p) => p.name === 'eu50');
-}
-
-describe('one-click 50 EU visitors (on-demand fleet)', () => {
-  let server: RunningServer;
-  let fixture: FixtureTarget;
-  let tmp: string;
-  let base: string;
-  let cookie: string;
-  let gce: FakeGce;
-  let clock = Date.now();
-
-  beforeAll(async () => {
-    delete process.env.PUBLIC_URL;
-    tmp = await mkdtemp(join(tmpdir(), 'loadparty-eu50-'));
-    fixture = await startFixtureTarget();
-    gce = fakeGce('TERMINATED');
-    server = await startServer(
-      {
-        port: 0,
-        dataDir: tmp,
-        dbPath: join(tmp, 'test.db'),
-        devAuth: true,
-        allowPrivateTargets: true,
-        requireDomainVerification: false,
-        probeLocal: false,
-        probeRegion: 'us',
-        probeJoinToken: 'eu50-join',
-        demoEnabled: false,
-        maxActiveTests: 5,
-        probeStaleMs: 120_000,
-        fleet: { region: 'eu', project: 'proj', zone: 'europe-west3-a', instance: 'eu-vm', idleStopMinutes: 5, warmupSeconds: 75 },
-      },
-      { fleetDeps: { fetch: gce.fetch, now: () => clock, log: () => undefined } },
-    );
-    base = server.url;
-    const login = await jsonFetch(base, '/api/auth/dev', { body: { email: 'eu50@example.test' } });
-    cookie = cookieFrom(login);
-    await jsonFetch(base, '/api/me/plan', { cookie, method: 'PATCH', body: { plan: 'pro' } });
-  }, 60_000);
-
-  afterAll(async () => {
-    await server?.close();
-    await fixture?.close();
-    await rm(tmp, { recursive: true, force: true });
-  });
-
-  let usProbe: Record<string, string>;
-  let euProbe: Record<string, string>;
-
-  it('advertises the preset as available-but-sleeping when only the US home probe is online', async () => {
-    usProbe = await registerProbe(base, 'us-home', 'us', 40);
-    await server.ctx.fleet!.refresh(true);
-    const p = await preset(base);
-    expect(p).toMatchObject({ name: 'eu50', region: 'eu', visitors: 50, available: true, ready: false, fleet: 'stopped' });
-  });
-
-  it('rejects unknown presets and bad URLs immediately (no VM start)', async () => {
-    const bad = await jsonFetch(base, '/api/quick-test', { cookie, body: { url: fixture.url, preset: 'us500' } });
-    expect(bad.status).toBe(400);
-    expect(bad.data.error).toBe('INVALID_PRESET');
-    const badUrl = await jsonFetch(base, '/api/quick-test', { cookie, body: { url: 'ftp://nope', preset: 'eu50' } });
-    expect(badUrl.status).toBe(400);
-    expect(gce.calls.some((c) => c.url.endsWith('/start'))).toBe(false);
-  });
-
-  it('first click wakes the EU VM and answers 202 warming with Retry-After', async () => {
-    const r = await jsonFetch(base, '/api/quick-test', { cookie, body: { url: fixture.url, preset: 'eu50' } });
-    expect(r.status).toBe(202);
-    expect(r.data).toMatchObject({ status: 'warming', preset: 'eu50', fleet: 'starting' });
-    expect(Number(r.headers.get('retry-after'))).toBeGreaterThan(0);
-    expect(gce.calls.filter((c) => c.url.endsWith('/start')).length).toBe(1);
-    // Booting: another click does not start it twice.
-    gce.status = 'RUNNING';
-    const again = await jsonFetch(base, '/api/quick-test', { cookie, body: { url: fixture.url, preset: 'eu50' } });
-    expect(again.status).toBe(202);
-    expect(again.data.fleet).toBe('running');
-    expect(gce.calls.filter((c) => c.url.endsWith('/start')).length).toBe(1);
-  });
-
-  it('once the EU probe registers, the click creates exactly one 50-visitor EU job', async () => {
-    euProbe = await registerProbe(base, 'gce-eu-probe', 'eu', 60);
-    const p = await preset(base);
-    expect(p).toMatchObject({ ready: true, available: true, fleet: 'running' });
-
-    const r = await jsonFetch<{ run: TestRunPublic }>(base, '/api/quick-test', { cookie, body: { url: fixture.url, preset: 'eu50' } });
-    expect(r.status).toBe(201);
-    const job = await claim(base, euProbe);
-    expect(job.region).toBe('eu');
-    expect(job.visitors).toBe(50);
-    expect(job.profile.visitors).toBe(50);
-    expect(job.profile.maxSessionsPerVisitor).toBe(1);
-    expect(job.profile.retryTransient).toBe(true);
-    // The US probe must not receive any part of it.
-    const usClaim = await jsonFetch<{ job: JobSpec | null }>(base, '/api/probes/claim', { method: 'POST', headers: usProbe, body: {} });
-    expect(usClaim.data.job).toBeNull();
-
-    const done = await jsonFetch(base, `/api/probes/jobs/${job.jobId}/complete`, {
-      method: 'POST',
-      headers: euProbe,
-      body: { result: fakeResult(job), status: 'completed' },
-    });
-    expect(done.status).toBe(200);
-    const detail = await waitForRun(base, r.data.run.id, { cookie, timeoutMs: 20_000 });
-    expect(detail.run.status).toBe('completed');
-    expect(detail.report!.summary.sessions).toBe(50);
-    expect(detail.report!.method.probeRegions).toEqual(['EU']);
-  }, 60_000);
-
-  it('a plain quick test stays on the single home (US) region', async () => {
-    const r = await jsonFetch<{ run: TestRunPublic }>(base, '/api/quick-test', { cookie, body: { url: fixture.url } });
-    expect(r.status).toBe(201);
-    const job = await claim(base, usProbe);
-    expect(job.region).toBe('us');
-    const euClaim = await jsonFetch<{ job: JobSpec | null }>(base, '/api/probes/claim', { method: 'POST', headers: euProbe, body: {} });
-    expect(euClaim.data.job).toBeNull();
-    await jsonFetch(base, `/api/probes/jobs/${job.jobId}/complete`, {
-      method: 'POST',
-      headers: usProbe,
-      body: { result: fakeResult(job), status: 'completed' },
-    });
-    await waitForRun(base, r.data.run.id, { cookie, timeoutMs: 20_000 });
-  }, 40_000);
-
-  it('auto-stops the idle EU VM, drains it from scheduling, and wakes it again on the next click', async () => {
-    clock += 6 * 60_000;
-    await server.ctx.fleet!.idleTick(server.db);
-    expect(gce.calls.filter((c) => c.url.endsWith('/stop')).length).toBe(1);
-    expect(activeProbes(server.ctx).some((p) => p.region === 'eu')).toBe(false);
-    const p = await preset(base);
-    expect(p).toMatchObject({ ready: false, available: true, fleet: 'stopping' });
-
-    const waking = await jsonFetch(base, '/api/quick-test', { cookie, body: { url: fixture.url, preset: 'eu50' } });
-    expect(waking.status).toBe(202);
-    expect(waking.data.fleet).toBe('stopping');
-
-    gce.status = 'TERMINATED';
-    clock += 10_000;
-    const restart = await jsonFetch(base, '/api/quick-test', { cookie, body: { url: fixture.url, preset: 'eu50' } });
-    expect(restart.status).toBe(202);
-    expect(restart.data.fleet).toBe('starting');
-    expect(gce.calls.filter((c) => c.url.endsWith('/start')).length).toBe(2);
-  });
+const url = 'http://127.0.0.1/fixture';
+const eu = {url,preset:'eu50'};
+const cleanups: (()=>void)[] = [];
+afterEach(()=>{
+  vi.unstubAllGlobals();
+  while(cleanups.length) cleanups.pop()!();
 });
 
-describe('EU preset without an on-demand fleet', () => {
-  let server: RunningServer;
-  let tmp: string;
-  let base: string;
-  let cookie: string;
-
-  beforeAll(async () => {
-    delete process.env.PUBLIC_URL;
-    tmp = await mkdtemp(join(tmpdir(), 'loadparty-eu50b-'));
-    server = await startServer({
-      port: 0,
-      dataDir: tmp,
-      dbPath: join(tmp, 'test.db'),
-      devAuth: true,
-      allowPrivateTargets: true,
-      requireDomainVerification: false,
-      probeLocal: false,
-      probeRegion: 'us',
-      probeJoinToken: 'eu50-join',
-      demoEnabled: false,
-      fleet: undefined,
-    });
-    base = server.url;
-    cookie = cookieFrom(await jsonFetch(base, '/api/auth/dev', { body: { email: 'nofleet@example.test' } }));
-  }, 60_000);
-
-  afterAll(async () => {
-    await server?.close();
-    await rm(tmp, { recursive: true, force: true });
+async function setup(pro=true) {
+  const db=openDb(':memory:');
+  cleanups.push(()=>db.close());
+  const config=loadConfig({
+    dbPath:':memory:',publicUrl:'http://127.0.0.1:4310',host:'127.0.0.1',
+    isProd:false,devAuth:true,privateMode:false,sessionSecret:'fixture-only',allowPrivateTargets:true,
+    requireDomainVerification:false,allowAnonymousQuickTest:false,probeLocal:false,probeRegion:'us',
+    probeJoinToken:'fixture-only-eu-join',demoEnabled:false,
+    eu50:{region:'eu',visitors:50,rampSeconds:10,holdSeconds:20,label:'EU'},
   });
+  const network=vi.fn(async()=>{throw Error('Network calls forbidden');});
+  vi.stubGlobal('fetch',network);
+  const ctx={config,db,rootDir:process.cwd()};
+  const app=createApp(ctx);
+  type Headers=Record<string,string>;
+  const request=async (path:string,body?:unknown,headers:Headers={})=>{
+    const response=await app.request(path,{method:body===undefined?'GET':'POST',
+      headers:{'content-type':'application/json',...headers},body:body===undefined?undefined:JSON.stringify(body)});
+    const text=await response.text();
+    return {status:response.status,headers:response.headers,text,data:response.headers.get('content-type')?.includes('json')?JSON.parse(text):null};
+  };
+  const signedIn=await request('/api/auth/dev',{email:'eu@example.test'});
+  const cookie=signedIn.headers.get('set-cookie')!.split(';')[0];
+  if(pro) db.exec("UPDATE users SET plan='pro'");
+  const quick=(body:unknown=eu)=>request('/api/quick-test',body,{cookie});
+  const register=async(region:string,maxBrowsers:number)=>{
+    const reg=await request('/api/probes/register',{name:region+'-fixture',region,maxBrowsers},{'x-probe-join-token':config.probeJoinToken});
+    expect(reg.status,reg.text).toBe(201);
+    return {'x-probe-id':reg.data.probeId as string,'x-probe-secret':reg.data.secret as string};
+  };
+  const preset=async()=>(await request('/api/meta')).data.quickTest.presets?.find((p:QuickPresetPublic)=>p.name==='eu50');
+  const claim=async(headers:Headers):Promise<JobSpec|null>=>(await request('/api/probes/claim',{},headers)).data.job;
+  const noJobs=()=>{
+    for(const table of ['runs','jobs','usage_ledger']) expect(db.prepare('SELECT COUNT(*) n FROM '+table).get()?.n).toBe(0);
+    expect(network).not.toHaveBeenCalled();
+  };
+  return {config,db,network,cookie,request,quick,register,preset,claim,noJobs};
+}
 
-  it('is hidden when no EU probe or fleet exists, and answers 503 instead of hanging', async () => {
-    await registerProbe(base, 'us-home', 'us', 40);
-    expect(await preset(base)).toBeUndefined();
-    const r = await jsonFetch(base, '/api/quick-test', { cookie, body: { url: 'https://example.com/', preset: 'eu50' } });
-    expect(r.status).toBe(503);
-    expect(r.data.error).toBe('PRESET_UNAVAILABLE');
+describe('EU preset uses existing capacity only',()=>{
+  it('rejects cloud configuration and exposes no start or stop operation',async()=>{
+    const {config,request,cookie,noJobs}=await setup();
+    expect(config.fleet).toBeUndefined();
+    const fleet={region:'eu',project:'fixture',zone:'eu-a',instance:'worker',idleStopMinutes:10,warmupSeconds:75};
+    expect(()=>validatePrivateConfig({...config,fleet})).toThrow(/disabled/);
+    for(const op of ['start','stop']) expect((await request('/api/admin/fleet/'+op,{}, {cookie})).status).toBe(404);
+    noJobs();
   });
-
-  it('is shown but disabled with a clear reason when the EU probe is too small', async () => {
-    await registerProbe(base, 'eu-small', 'eu', 10);
-    const p = await preset(base);
-    expect(p).toMatchObject({ available: false, ready: false, fleet: 'none' });
-    expect(p!.reason).toMatch(/10 browsers/);
-    const r = await jsonFetch(base, '/api/quick-test', { cookie, body: { url: 'https://example.com/', preset: 'eu50' } });
-    expect(r.status).toBe(503);
+  it('does not wake an offline region or fall back to US',async()=>{
+    const {register,preset,quick,noJobs}=await setup();
+    await register('us',60);
+    expect(await preset()).toBeUndefined();
+    for(let i=0;i<2;i++) {
+      const r=await quick();
+      expect(r.status,r.text).toBe(503);
+      expect(r.data.error).toBe('PRESET_REGION_OFFLINE');
+      expect(r.headers.has('retry-after')).toBe(false);
+    }
+    noJobs();
+  });
+  it('reports insufficient EU capacity',async()=>{
+    const {register,preset,quick,noJobs}=await setup();
+    await register('eu',10);
+    expect(await preset()).toMatchObject({available:false,ready:false,fleet:'none',reason:expect.stringMatching(/10 browsers/)});
+    const r=await quick();
+    expect(r.status,r.text).toBe(503);
+    expect(r.data.error).toBe('CAPACITY');
+    noJobs();
+  });
+  it('requires authentication and rejects a 50-person preset on a free plan',async()=>{
+    const {register,request,quick,noJobs}=await setup(false);
+    await register('eu',60);
+    expect((await request('/api/quick-test',eu)).status).toBe(401);
+    const denied=await quick();
+    expect(denied.status,denied.text).toBe(403);
+    expect(denied.data.error).toBe('PLAN_REQUIRED');
+    noJobs();
+  });
+  it('rejects invalid URLs and unknown presets before any work',async()=>{
+    const {register,quick,noJobs}=await setup();
+    await register('eu',60);
+    expect((await quick({url,preset:'unknown'})).status).toBe(400);
+    expect((await quick({...eu,url:'ftp://127.0.0.1/'})).status).toBe(400);
+    noJobs();
+  });
+  it('claims exactly one 50-visitor EU job, records the report and keeps ordinary quick tests on US',async()=>{
+    const {db,request,register,preset,quick,claim,cookie,network}=await setup();
+    const us=await register('us',40), worker=await register('eu',60);
+    expect(await preset()).toMatchObject({name:'eu50',region:'eu',visitors:50,available:true,ready:true,fleet:'none'});
+    const created=await quick();
+    expect(created.status,created.text).toBe(201);
+    expect(db.prepare('SELECT COUNT(*) n FROM jobs').get()?.n).toBe(1);
+    expect(await claim(us)).toBeNull();
+    const job=(await claim(worker))!;
+    expect(job).toMatchObject({region:'eu',visitors:50,profile:{visitors:50,maxSessionsPerVisitor:1,retryTransient:true}});
+    const result={...fakeResult(job),probeId:worker['x-probe-id'],schemaVersion:2};
+    const done=await request('/api/probes/jobs/'+job.jobId+'/complete',{result,status:'completed'},worker);
+    expect(done.status,done.text).toBe(200);
+    const detail=await request('/api/runs/'+created.data.run.id,undefined,{cookie});
+    expect(detail.data.run.status).toBe('completed');
+    expect(detail.data.report.summary.sessions).toBe(50);
+    expect(detail.data.report.method.probeRegions).toEqual(['EU']);
+    const ordinary=await quick({url});
+    expect(ordinary.status,ordinary.text).toBe(201);
+    expect((await claim(us))?.region).toBe('us');
+    expect(await claim(worker)).toBeNull();
+    expect(network).not.toHaveBeenCalled();
   });
 });

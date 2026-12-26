@@ -10,6 +10,8 @@ function session(over: Partial<BrowserSession> = {}): BrowserSession {
     id: `s-${Math.random().toString(36).slice(2)}`,
     visitorIndex: 0,
     sessionIndex: 0,
+    egressIp:'203.0.113.10',
+    mobileControls:{device:true,network:true,cpu:true},
     device: 'desktop',
     cohort: 'warm',
     region: 'eu',
@@ -45,7 +47,7 @@ function rawData(sessions: BrowserSession[], over: Partial<RawRunData> = {}): Ra
     aborted: false,
     ipModeRequested: 'auto',
     ipModeUsed: 'probe',
-    visitorsAssigned: 40,
+    visitorsAssigned: new Set(sessions.map(s=>s.visitorIndex)).size,
     protocolVisitorsAssigned: 0,
     browserSessions: sessions,
     protocol: null,
@@ -62,7 +64,7 @@ function rawData(sessions: BrowserSession[], over: Partial<RawRunData> = {}): Ra
   };
 }
 
-const profile: ResolvedProfile = resolveProfile('launch', { visitors: 40, holdSeconds: 60, rampSeconds: 10 }).profile;
+const profile: ResolvedProfile = resolveProfile('launch', { visitors: 20, holdSeconds: 60, rampSeconds: 10 }).profile;
 
 describe('profiles', () => {
   it('resolves launch defaults and plan caps', () => {
@@ -92,11 +94,15 @@ describe('profiles', () => {
     expect(p.rampSeconds).toBe(8);
   });
   it('rejects scale on free', () => {
-    expect(() => resolveProfile('scale', { visitors: 200 }, planByName('free'))).toThrow(/Founder/);
+    expect(() => resolveProfile('scale', { visitors: 200 }, planByName('free'))).toThrow(/^Scale is unavailable for this account\. Use a supported browser profile\.$/);
   });
   it('has coherent plan metadata', () => {
     expect(PLANS.map((p) => p.name)).toEqual(['free', 'pro', 'agency']);
     expect(planByName('pro').allowCrowd).toBe(true);
+    for (const plan of PLANS.slice(1)) {
+      expect(plan.priceMonthly).toBeNull();
+      expect(plan.priceLabel).toBe('Administrator assigned');
+    }
     expect(planByName('free').allowCrowd).toBe(false);
   });
 });
@@ -159,7 +165,7 @@ describe('buildReport', () => {
     expect(report.errors.endpoints[0]?.failures).toBe(8);
     expect(report.errors.breakdown.find((b) => b.status === 429)?.count).toBe(8);
     expect(report.findings.some((f) => f.category === 'api')).toBe(true);
-    expect(report.findings[0]?.prompt).toContain('/api/availability');
+    expect(report.findings[0]?.title).toContain('/api/availability');
     expect(['caveats', 'fail']).toContain(report.run.verdict);
     expect(report.checks.some((c) => c.name === 'Worst endpoint')).toBe(true);
   });
@@ -187,7 +193,7 @@ describe('buildReport', () => {
     expect(report.regions.map((r) => r.region)).toEqual(['EU', 'US']);
     expect(report.devices.mobile.sessions).toBe(6);
     expect(report.devices.desktop.sessions).toBe(12);
-    expect(report.cohorts.cold.sessions).toBe(2);
+    expect(report.cohorts.cold.sessions).toBe(5);
     expect(report.findings.some((f) => f.id === 'mobile-lcp')).toBe(true);
     expect(report.findings.some((f) => f.id === 'cold-start')).toBe(true);
     expect(report.findings.find((f) => f.id === 'mobile-lcp')?.title).toContain('hero image');

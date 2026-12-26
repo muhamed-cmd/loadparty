@@ -11,6 +11,9 @@ import { p95 } from './support.js';
 export type { TimeBucket };
 
 export interface ProgressSample {
+  windowRequests: number;
+  windowErrors: number;
+  windowTtfb: number[];
   t: number;
   active: number;
   rps: number;
@@ -31,7 +34,12 @@ interface WindowTtfb {
 }
 
 export class RunState {
-  readonly t0: number;
+  t0: number;
+  private readonly cancellation = new AbortController();
+  get signal(): AbortSignal { return this.cancellation.signal; }
+  replayActive = 0;
+  inFlight = 0;
+  omitted = 0;
   readonly deadlineAt: number;
   active = 0;
   browserSessions = 0;
@@ -66,6 +74,11 @@ export class RunState {
     this.liveScreenshots[device] = dataUrl;
     if (!this.pendingScreenshots) this.pendingScreenshots = {};
     this.pendingScreenshots[device] = dataUrl;
+  }
+
+  startMeasurement(epoch: number): void {
+    this.t0 = epoch;
+    this.lastSampleAt = epoch;
   }
 
   beginSession(): void {
@@ -136,7 +149,8 @@ export class RunState {
     this.pendingScreenshots = null;
     return {
       t,
-      active: this.active,
+      windowRequests:reqs.length, windowErrors:errs, windowTtfb:ttfb,
+      active: this.active + this.replayActive,
       rps,
       p95TtfbMs: p95(ttfb),
       errorRate: reqs.length ? errs / reqs.length : 0,
@@ -151,7 +165,8 @@ export class RunState {
     const t = Math.max(0, Math.floor((now - this.t0) / 1000));
     const bucket: TimeBucket = {
       t,
-      active: this.active,
+      active: this.active + this.replayActive,
+      browserActive: this.active, replayActive: this.replayActive, inFlight: this.inFlight,
       requests: this.sinceReq,
       errors: this.sinceErr,
       ttfb: [...this.sinceTtfb],
@@ -184,6 +199,7 @@ export class RunState {
   abort(reason: string): void {
     if (this.aborted) return;
     this.aborted = true;
+    this.cancellation.abort();
     this.abortReason = reason;
     for (const fn of [...this.abortListeners]) {
       try {

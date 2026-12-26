@@ -30,5 +30,5 @@ process.on('SIGTERM', () => shutdown(0));
 console.log('Starting LoadParty dev stack…');
 console.log('  API + probe: http://localhost:4310');
 console.log('  Web (Vite):  http://localhost:5173\n');
-run('server', 'pnpm', ['exec', 'tsx', 'src/server/index.ts']);
+run('server', 'pnpm', ['exec', 'tsx', 'src/server/main.ts']);
 run('web', 'pnpm', ['exec', 'vite']);

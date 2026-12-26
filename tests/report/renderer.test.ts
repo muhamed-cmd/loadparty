@@ -38,7 +38,7 @@ describe('report renderer', () => {
     expect(out).toContain('Stop');
     expect(out).toContain('/api/availability');
     expect(out).toContain('Paste into Cursor / Claude Code');
-    expect(out).toContain('Add a 30–60s cache');
+    expect(out).toContain('Review the recorded endpoint failures');
     expect(out).toContain('data-copy-src');
   });
 
@@ -75,7 +75,7 @@ describe('report renderer', () => {
   });
 
   it('shows a positive empty state when there are no findings', () => {
-    const out = html(makeReport({ findings: [] }));
+    const out = html(makeReport({ findings: [],run:{verdict:'pass'} }));
     expect(out).toContain('No launch-blocking issues found');
   });
 
@@ -90,7 +90,7 @@ describe('report renderer', () => {
     expect(out).toContain('Not enough data for a curve');
   });
 
-  it('falls back to desktop LCP when mobile data is missing', () => {
+  it('labels desktop explicitly when mobile is missing', () => {
     const out = html(
       makeReport({
         summary: { lcpMobile: null },
@@ -98,6 +98,7 @@ describe('report renderer', () => {
       }),
     );
     expect(out).toContain('Desktop LCP');
+    expect(out).toContain('mobile LCP <b>unavailable</b>');
   });
 
   it('hides the share button in local mode and when no share URL', () => {

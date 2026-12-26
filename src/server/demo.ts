@@ -15,27 +15,30 @@ export interface DemoState {
   lastRequestAt: number;
 }
 
-const state: DemoState = {
-  windowStart: 0,
-  windowCount: 0,
-  coldLeft: 4,
-  inFlight: 0,
-  total: 0,
-  errors: 0,
-  lastRequestAt: 0,
-};
-
-export function resetDemoState(): void {
-  state.windowStart = 0;
-  state.windowCount = 0;
-  state.coldLeft = 4;
-  state.inFlight = 0;
-  state.total = 0;
-  state.errors = 0;
-  state.lastRequestAt = 0;
+function freshState(): DemoState {
+  return { windowStart: 0, windowCount: 0, coldLeft: DEMO_LIMITS.coldStartRequests, inFlight: 0, total: 0, errors: 0, lastRequestAt: 0 };
 }
 
-export function demoState(): DemoState {
+// Per-instance, per-run counters. Only active demo run IDs can allocate buckets.
+// Swapping the manual fixture leaves in-flight closures attached to their own state.
+let manual: DemoState | undefined;
+const instances = new WeakMap<Db, Map<string, DemoState>>();
+
+export function resetDemoState(): void { manual = undefined; }
+export function demoState(): DemoState { return manual ??= freshState(); }
+
+export function demoRunState(db: Db, runId: string): DemoState {
+  if (!runId || runId.length > 128 ||
+      !db.prepare("SELECT 1 FROM runs WHERE id = ? AND is_demo = 1 AND status = 'running'").get(runId)) return demoState();
+  let active = instances.get(db);
+  if (!active) { active = new Map(); instances.set(db, active); }
+  const found = active.get(runId);
+  if (found) return found;
+  for (const [id, prior] of active) {
+    if (!prior.inFlight && !db.prepare("SELECT 1 FROM runs WHERE id = ? AND status = 'running'").get(id)) active.delete(id);
+  }
+  const state = freshState();
+  active.set(runId, state);
   return state;
 }
 
@@ -56,9 +59,10 @@ export const DEMO_LIMITS = {
  * - Simulates a 4-request cold start (600ms) and a small DB pool.
  * At 24 concurrent visitors this produces realistic partial failures.
  */
-export async function handleDemoAvailability(c: Context): Promise<Response> {
+export async function handleDemoAvailability(c: Context, db: Db): Promise<Response> {
+  const state = demoRunState(db, c.req.header('x-loadparty-run') ?? '');
   const now = Date.now();
-  state.total++;
+  const sequence = ++state.total;
   state.lastRequestAt = now;
   if (now - state.windowStart > DEMO_LIMITS.windowMs) {
     state.windowStart = now;
@@ -92,7 +96,7 @@ export async function handleDemoAvailability(c: Context): Promise<Response> {
       `app;dur=${cold ? DEMO_LIMITS.coldStartDelayMs : DEMO_LIMITS.normalDelayMs}, cold;desc="${cold ? 'yes' : 'no'}"`,
     );
     return c.json({
-      slots: 27 - (state.total % 9),
+      slots: 27 - (sequence % 9),
       waitlist: 1284,
       coldStart: cold,
       checkedAt: new Date().toISOString(),

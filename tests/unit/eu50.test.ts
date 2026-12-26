@@ -5,11 +5,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { resolveProfile } from '../../src/core/profiles.js';
 import { isTransientFailure } from '../../src/engine/browser.js';
 import {
-  cdpLanguageList,
-  chromeVersionFrom,
   pickPersona,
   regionPool,
-  userAgentOverride,
 } from '../../src/engine/persona.js';
 import { openDb, type Db } from '../../src/server/db.js';
 import { fakeGce } from '../helpers/fake-gce.js';
@@ -39,29 +36,13 @@ describe('browser personas', () => {
     expect(regionPool('apac')[0]!.timezoneId).toMatch(/^(Asia|Australia)\//);
   });
 
-  it('builds a consistent, non-headless Chrome identity from the real Chromium version', () => {
-    const p = pickPersona({ region: 'eu', device: 'desktop', seed: 'x', browserVersion: 'HeadlessChrome/153.0.7000.10' });
-    expect(p.userAgent).toContain('Chrome/153.0.0.0');
-    expect(p.userAgent).not.toMatch(/Headless/i);
-    const brands = p.userAgentMetadata.brands.map((b) => b.brand);
-    expect(brands).toContain('Google Chrome');
-    expect(brands).toContain('Chromium');
-    expect(brands.join(' ')).not.toMatch(/Headless/i);
-    expect(p.userAgentMetadata.fullVersion).toBe('153.0.7000.10');
-    const m = pickPersona({ region: 'eu', device: 'mobile', seed: 'y', browserVersion: '153.0.7000.10' });
-    expect(m.isMobile).toBe(true);
-    expect(m.userAgent).toContain('Mobile Safari');
-    expect(m.userAgentMetadata.platform).toBe('Android');
-    expect(m.navigatorPlatform).toBe('Linux armv81');
-  });
-
-  it('falls back to a sane Chrome version and strips q-values for CDP', () => {
-    expect(chromeVersionFrom(undefined).major).toMatch(/^\d+$/);
-    expect(chromeVersionFrom('131.0.6778.33')).toEqual({ major: '131', full: '131.0.6778.33' });
-    expect(cdpLanguageList('de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7')).toBe('de-DE,de,en-US,en');
-    const o = userAgentOverride(pickPersona({ region: 'eu', device: 'desktop', seed: 'z' }));
-    expect(o.acceptLanguage).not.toContain('q=');
-    expect(o.platform).toBeTruthy();
+  it('retains explicit identification on every viewport', () => {
+    for (const device of ['desktop','mobile'] as const) {
+      const p=pickPersona({region:'eu',device,seed:'fixture'});
+      expect(p.userAgent).toMatch(/^LoadPartyBot/);
+      expect(p.isMobile).toBe(device==='mobile');
+      expect(p).not.toHaveProperty('userAgentMetadata');
+    }
   });
 });
 
@@ -117,78 +98,24 @@ describe('GceFleet', () => {
     expect(mapGceStatus('weird')).toBe('unknown');
   });
 
-  it('starts a stopped VM on prepare and reports progress without throwing', async () => {
-    const gce = fakeGce('TERMINATED');
-    const fleet = new GceFleet(fleetCfg, { fetch: gce.fetch, log: () => undefined });
-    const r1 = await fleet.prepare();
-    expect(r1.state).toBe('starting');
-    expect(r1.retryAfterSeconds).toBeGreaterThan(0);
-    const start = gce.calls.find((c) => c.method === 'POST');
-    expect(start?.url).toBe(
-      'https://compute.googleapis.com/compute/v1/projects/proj-from-metadata/zones/europe-west3-a/instances/loadparty-eu-probe/start',
-    );
-    // A second click while booting must not issue another start.
-    const r2 = await fleet.prepare();
-    expect(r2.state).toBe('starting');
-    expect(gce.calls.filter((c) => c.method === 'POST').length).toBe(1);
-    gce.status = 'RUNNING';
-    const r3 = await fleet.prepare();
-    expect(r3.state).toBe('running');
-    expect(r3.message).toMatch(/connecting/);
-  });
-
-  it('never throws when the Compute API fails', async () => {
-    const gce = fakeGce('TERMINATED');
-    gce.fail = true;
-    const fleet = new GceFleet({ ...fleetCfg, project: 'p' }, { fetch: gce.fetch, log: () => undefined });
-    const r = await fleet.prepare();
-    expect(r.state).toBe('error');
-    expect(r.message).toMatch(/Couldn't/);
-  });
-
-  it('stops the VM after the idle window, drains the region first, and not while jobs run', async () => {
-    let clock = 1_000_000;
-    const gce = fakeGce('RUNNING');
-    const fleet = new GceFleet({ ...fleetCfg, project: 'p' }, { fetch: gce.fetch, now: () => clock, log: () => undefined });
-    db.prepare(
-      "INSERT INTO probes(id, name, region, secret_hash, status, max_browsers, created_at, last_seen_at) VALUES ('pr_eu','gce-eu','eu','x','active',60,?,?)",
-    ).run(Date.now(), Date.now());
+  it('does not wake, stop or drain provisioned VMs from customer traffic', async()=>{
+    const gce=fakeGce('TERMINATED');
+    const fleet=new GceFleet(fleetCfg,{fetch:gce.fetch,log:()=>{}});
+    expect((await fleet.prepare()).state).toBe('error');
     await fleet.idleTick(db);
-    expect(gce.calls.some((c) => c.url.endsWith('/stop'))).toBe(false);
-
-    // Busy region: an active job keeps the VM up even past the idle window.
-    db.prepare(
-      "INSERT INTO runs(id, slug, url, host, profile, mode, status, visibility, is_demo, sandbox, plan_json, regions_json, created_at, deadline_at) VALUES ('run_f','f','https://x.test/','x.test','launch','browser','running','private',0,0,'{}','[\"eu\"]',?,?)",
-    ).run(Date.now(), Date.now() + 60_000);
-    db.prepare(
-      "INSERT INTO jobs(id, run_id, probe_id, region, status, job_json, created_at) VALUES ('job_f','run_f','pr_eu','eu','running','{}',?)",
-    ).run(Date.now());
-    expect(regionBusy(db, 'eu')).toBe(true);
-    clock += 10 * 60_000;
-    await fleet.idleTick(db);
-    expect(gce.calls.some((c) => c.url.endsWith('/stop'))).toBe(false);
-
-    db.prepare("UPDATE jobs SET status = 'completed' WHERE id = 'job_f'").run();
-    expect(regionBusy(db, 'eu')).toBe(false);
-    clock += 4 * 60_000;
-    await fleet.idleTick(db); // only 4 min idle since the job was last seen
-    expect(gce.calls.some((c) => c.url.endsWith('/stop'))).toBe(false);
-    clock += 2 * 60_000;
-    await fleet.idleTick(db);
-    expect(gce.calls.filter((c) => c.url.endsWith('/stop')).length).toBe(1);
-    expect(fleet.isDraining()).toBe(true);
-    expect(fleet.state).toBe('stopping');
-    const probe = db.prepare("SELECT status FROM probes WHERE id = 'pr_eu'").get() as { status: string };
-    expect(probe.status).toBe('offline');
-
-    // A click while stopping waits, then restarts once the VM is down.
-    const waking = await fleet.prepare();
-    expect(waking.state).toBe('stopping');
-    gce.status = 'TERMINATED';
-    clock += 5_000;
-    const restart = await fleet.prepare();
-    expect(restart.state).toBe('starting');
+    expect(gce.calls).toEqual([]);
     expect(fleet.isDraining()).toBe(false);
+  });
+
+  it('reports stale provider health even under repeated polling failures',async()=>{
+    let now=1000000;
+    const gce=fakeGce('RUNNING');
+    const fleet=new GceFleet(fleetCfg,{fetch:gce.fetch,now:()=>now,log:()=>{}});
+    expect(await fleet.refresh(true)).toBe('running');
+    gce.fail=true;
+    for(let i=0;i<5;i++){now+=60000;await fleet.refresh(true);}
+    expect(fleet.state).toBe('error');
+    expect(gce.calls.some(c=>c.method==='POST')).toBe(false);
   });
 
   it('reads its config from the environment', () => {

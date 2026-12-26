@@ -27,13 +27,13 @@ export const PLANS: PlanLimits[] = [
     allowScale: false,
     allowCustomIpMode: false,
     retentionDays: 30,
-    blurb: '3 launch tests a month, 40 real visitors, 2 regions. Enough to know if you survive launch day.',
+    blurb: 'Up to 3 tests per month, 40 synthetic visitors and 2 regions, subject to capacity.',
   },
   {
     name: 'pro',
     label: 'Founder',
-    priceMonthly: 19,
-    priceLabel: '$19/mo',
+    priceMonthly: null,
+    priceLabel: 'Administrator assigned',
     maxVisitors: 500,
     maxHoldSeconds: 600,
     maxRampSeconds: 120,
@@ -43,13 +43,13 @@ export const PLANS: PlanLimits[] = [
     allowScale: true,
     allowCustomIpMode: true,
     retentionDays: 365,
-    blurb: 'Crowd IPv4 runs, hybrid 500-visitor tests, scheduled checks, history and CI budgets.',
+    blurb: 'Administrator-assigned profile. Hybrid tests require independently verified worker capacity.',
   },
   {
     name: 'agency',
     label: 'Agency',
-    priceMonthly: 79,
-    priceLabel: '$79/mo',
+    priceMonthly: null,
+    priceLabel: 'Administrator assigned',
     maxVisitors: 1000,
     maxHoldSeconds: 900,
     maxRampSeconds: 180,
@@ -58,18 +58,10 @@ export const PLANS: PlanLimits[] = [
     allowCrowd: true,
     allowScale: true,
     allowCustomIpMode: true,
-    retentionDays: 730,
-    blurb: 'More sites, more tests, priority queue and white-label reports.',
+    retentionDays: 365,
+    blurb: 'Administrator-assigned profile with higher limits subject to verified capacity.',
   },
 ];
-
-export const LAUNCH_PACK = {
-  name: 'Launch Pack',
-  price: 19,
-  priceLabel: '$19 one-time',
-  blurb:
-    'One hero 40-IPv4 Crowd run (or 100–200 hybrid visitors), private report, copy-paste AI fix prompts and one re-test.',
-};
 
 export function planByName(name: PlanName): PlanLimits {
   return PLANS.find((p) => p.name === name) ?? PLANS[0]!;
@@ -168,16 +160,16 @@ export function resolveProfile(
     rampSeconds = plan.maxRampSeconds;
   }
   if (name === 'crowd' && !plan.allowCrowd) {
-    warnings.push('Crowd mode is a Founder feature; running with standard probe IPs.');
+    warnings.push('Crowd mode is unavailable for this account. Using standard probe IPs.');
     ipMode = 'auto';
     mode = 'browser';
   }
   if (!opts.demo && !plan.allowCustomIpMode && !['auto', 'probe'].includes(ipMode)) {
-    warnings.push(`Custom IP modes (${ipMode}) require the Founder plan; running with standard probe IPs.`);
+    warnings.push(`Custom IP modes (${ipMode}) are unavailable for this account. Using standard probe IPs.`);
     ipMode = 'auto';
   }
   if (name === 'scale' && !plan.allowScale) {
-    throw new ProfileError('Scale tests (100–500 visitors) are available on the Founder plan. Free tests run 40 real browsers.');
+    throw new ProfileError('Scale is unavailable for this account. Use a supported browser profile.');
   }
 
   if (opts.sandbox) {

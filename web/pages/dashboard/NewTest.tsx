@@ -1,258 +1,130 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import type { DomainPublic, MetaResponse, PlanLimits } from '@core/types';
-import { Check, Play, Shield, Sparkle, Zap } from '../../components/Icons';
-import { useToast } from '../../components/Toast';
-import { Alert, Button, Card, TextInput } from '../../components/ui';
-import { PresetButton, PresetProgress, findPreset, presetHint } from '../../components/PresetLaunch';
-import { api, isWarming } from '../../lib/api';
+import { Play, Shield, Zap } from '../../components/Icons';
+import { Alert, Button, Card, Modal, TextInput } from '../../components/ui';
+import { api } from '../../lib/api';
 import { usePresetLaunch } from '../../lib/usePresetLaunch';
-import { normalizeUrl } from '../../lib/format';
+import { cleanTarget, needsVerification, reviewTarget, type Mode } from '../../lib/review';
 import { useRouter } from '../../lib/router';
 
-export default function NewTest({
-  meta,
-  refreshAuth,
-}: {
-  meta: MetaResponse | null;
-  domains?: DomainPublic[];
-  refreshDomains?: () => Promise<void>;
-  refreshAuth?: () => Promise<void>;
-  plan?: PlanLimits;
+type Review = ReturnType<typeof reviewTarget>;
+
+export default function NewTest({ meta, domains, plan, reload, refreshAuth, userId, onVerify }: {
+  meta: MetaResponse;
+  domains: DomainPublic[];
+  plan: PlanLimits;
+  reload: () => Promise<MetaResponse | null>;
+  refreshAuth: () => Promise<void>;
+  userId: string;
+  onVerify: (origin: string) => void;
 }) {
-  const { navigate, path } = useRouter();
-  const { toast } = useToast();
-
-  const [url, setUrl] = useState<string>(() => {
-    const qs = path.split('?')[1] ?? '';
-    return new URLSearchParams(qs).get('url') ?? '';
-  });
-  const [submitting, setSubmitting] = useState(false);
-  const [demoLoading, setDemoLoading] = useState(false);
+  const { navigate } = useRouter();
+  const [url, setUrl] = useState('');
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [review, setReview] = useState<Review | null>(null);
+  const [origin, setOrigin] = useState('');
+  const { pending, launch, cancel, check, error: intentError } = usePresetLaunch(userId, (id) => {
+    void refreshAuth();
+    navigate('/app/runs/' + encodeURIComponent(id));
+  });
+  const quick = meta.quickTest;
+  const preset = quick?.presets?.find((p) => p.name === 'eu50');
+  const ready = !!quick?.enabled && !!quick.region && (quick.capacity ?? 0) >= quick.visitors && quick.visitors <= plan.maxVisitors;
+  const count = ready ? Math.min(quick!.visitors, plan.maxVisitors, quick!.capacity!) : 0;
+  const verified = domains.filter((d) => d.verified);
 
-  useEffect(() => {
-    const qs = path.split('?')[1] ?? '';
-    const prefill = new URLSearchParams(qs).get('url');
-    if (prefill) setUrl(prefill);
-  }, [path]);
-
-  const regionsList = meta?.regions ?? [];
-  const noProbes = meta !== null && regionsList.length === 0;
-  const quickVisitors = meta?.quickTest?.visitors ?? 20;
-  const quickSeconds = (meta?.quickTest?.rampSeconds ?? 4) + (meta?.quickTest?.holdSeconds ?? 15) + 6;
-  const eu50 = findPreset(meta?.quickTest?.presets);
-  const presetRun = usePresetLaunch();
-  const autoLaunched = useRef(false);
-
-  function validTarget(): string | null {
-    try {
-      return normalizeUrl(url);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Enter a valid URL like https://yoursite.com');
-      return null;
-    }
-  }
-
-  async function onSubmit(e: FormEvent) {
-    e.preventDefault();
+  async function prepare(mode: Mode) {
+    if (busy || pending) return;
     setError(null);
-
-    const target = validTarget();
-    if (!target) return;
-
-    if (noProbes) {
-      setError('No probes are online right now — try again in a moment.');
-      return;
-    }
-
-    setSubmitting(true);
+    setOrigin('');
+    setBusy(true);
     try {
-      const res = await api.quickTest(target);
-      if (isWarming(res)) throw new Error(res.message);
-      void refreshAuth?.();
-      navigate(`/app/runs/${res.run.id}`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to start the test';
-      setError(msg);
-    } finally {
-      setSubmitting(false);
-    }
+      const target = cleanTarget(url);
+      if (needsVerification(target, meta) && !verified.some((d) => d.origin === target.origin)) {
+        setOrigin(target.origin);
+        return;
+      }
+      const fresh = await reload();
+      if (fresh) setReview(reviewTarget(url, mode, fresh, plan, domains));
+    } catch (e) { setError(e instanceof Error ? e.message : 'Unable to review this test.'); }
+    finally { setBusy(false); }
   }
 
-  async function runPreset(targetOverride?: string) {
-    setError(null);
-    const target = targetOverride ?? validTarget();
-    if (!target) return;
-    const runId = await presetRun.launch(target, 'eu50');
-    if (runId) {
-      void refreshAuth?.();
-      navigate(`/app/runs/${runId}`);
-    }
-  }
-
-  // Landing page "50 EU visitors" click → sign-in → back here with ?preset=eu50: continue automatically.
-  useEffect(() => {
-    if (autoLaunched.current || !eu50?.available) return;
-    const qs = new URLSearchParams(path.split('?')[1] ?? '');
-    const prefill = qs.get('url');
-    if (qs.get('preset') !== 'eu50' || !prefill) return;
-    autoLaunched.current = true;
-    try {
-      void runPreset(normalizeUrl(prefill));
-    } catch {
-      /* invalid prefill: user fixes the field and clicks */
-    }
-  }, [eu50?.available, path]);
-
-  const shownError = error ?? presetRun.error;
-
+  function submit(e: FormEvent) { e.preventDefault(); void prepare('quick'); }
   async function runDemo() {
+    setBusy(true);
     setError(null);
-    setDemoLoading(true);
-    try {
-      const res = await api.createDemo();
-      navigate(`/app/runs/${res.run.id}`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to start the demo';
-      setError(msg);
-      toast(msg, 'error');
-    } finally {
-      setDemoLoading(false);
-    }
+    try { const res = await api.createDemo(); navigate('/app/runs/' + encodeURIComponent(res.run.id)); }
+    catch (e) { setError(e instanceof Error ? e.message : 'Demo unavailable.'); }
+    finally { setBusy(false); }
   }
 
   return (
     <div className="panel-grid">
-      <form className="panel-main" onSubmit={onSubmit} noValidate>
+      <div className="panel-main">
         <Card className="panel-card">
           <h1 className="panel-title">Run a launch test</h1>
-          <p className="panel-sub">
-            Drop any URL and hit test. Real desktop &amp; mobile Chromium browsers visit at once and build your
-            plain-English report in ~{quickSeconds} seconds — no parameters or technical setup needed.
-          </p>
-
-          <div className="url-drop-row">
-            <TextInput
-              id="test-url"
-              type="text"
-              inputMode="url"
-              aria-label="Website URL to test"
-              placeholder="https://yoursite.com"
-              value={url}
-              onChange={(e) => {
-                setUrl(e.target.value);
-                if (error) setError(null);
-                if (presetRun.error) presetRun.clearError();
-              }}
-              required
-              autoFocus
-            />
-            <Button
-              variant="primary"
-              size="lg"
-              type="submit"
-              loading={submitting}
-              icon={!submitting ? <Zap size={16} /> : undefined}
-              disabled={noProbes || demoLoading || presetRun.busy}
-            >
-              Test site
-            </Button>
-          </div>
-
-          {eu50 ? (
-            <div className="preset-row">
-              <PresetButton
-                preset={eu50}
-                busy={presetRun.busy}
-                disabled={submitting || demoLoading}
-                onClick={() => void runPreset()}
-              />
-              <span className="preset-hint">
-                {eu50.visitors} real Chrome sessions from the {eu50.region.toUpperCase()} probe · {presetHint(eu50)}
-              </span>
+          <p className="panel-sub">Review the load before sending synthetic Chromium sessions to a site you control.</p>
+          {pending ? <Alert tone="info" title={pending.cancelling ? 'Waiting for stop confirmation' : 'Checking your test request'}>
+            <div className="hero-ctas">
+              <Button onClick={check}>Check status</Button>
+              {!pending.cancelling && <Button variant="danger" onClick={cancel}>Cancel request</Button>}
+              <Button to="/app?tab=runs">View runs</Button>
             </div>
-          ) : null}
-
-          {presetRun.busy ? (
-            <PresetProgress
-              message={presetRun.message}
-              elapsedSeconds={presetRun.elapsedSeconds}
-              warmupSeconds={eu50?.warmupSeconds ?? 75}
-              onCancel={presetRun.cancel}
-            />
-          ) : null}
-
-          <div className="quick-pills" aria-label="Automatic test configuration">
-            <span className="quick-pill">
-              <Sparkle size={13} /> {quickVisitors} real Chromium browsers (desktop + Slow-4G mobile)
-            </span>
-            <span className="quick-pill">
-              <Check size={13} /> ~{quickSeconds}s instant run
-            </span>
-            <span className="quick-pill">
-              <Check size={13} /> Zero DNS or config setup
-            </span>
-          </div>
-
-          {noProbes ? (
-            <div className="submit-errors">
-              <Alert tone="warn" title="No probes online">
-                There are no browser probes connected right now. Try again in a minute.
-              </Alert>
-            </div>
-          ) : null}
-
-          {shownError ? (
-            <div className="submit-errors">
-              <Alert tone="error" title="Couldn't start the test">
-                {shownError}
-              </Alert>
-            </div>
-          ) : null}
-
-          <div className="quick-demo-bar">
-            <span>No URL handy right now?</span>
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={demoLoading}
-              disabled={submitting || noProbes || presetRun.busy}
-              icon={!demoLoading ? <Play size={14} /> : undefined}
-              onClick={() => void runDemo()}
-            >
-              Test the built-in demo site
-            </Button>
-          </div>
+          </Alert> : <>
+            {quick?.requireDomainVerification && <div className="hero-ctas">
+              {verified.map((d) => <Button key={d.id} size="sm" onClick={() => { setUrl(d.origin); setOrigin(''); setError(null); }}>{d.origin}</Button>)}
+              <Button variant="ghost" size="sm" icon={<Shield size={15}/>} onClick={() => onVerify('')}>Verify an origin</Button>
+            </div>}
+            {ready ? <form onSubmit={submit} noValidate>
+              <label htmlFor="test-url" className="field-label">Public page address</label>
+              <div className="url-drop-row">
+                <TextInput id="test-url" inputMode="url" autoComplete="off" placeholder="https://example.com/" value={url}
+                  required disabled={busy} onChange={(e) => { setUrl(e.target.value); setOrigin(''); setError(null); }} />
+                <Button type="submit" variant="primary" loading={busy} icon={<Zap size={16}/>}>Review test</Button>
+              </div>
+              <p className="field-hint">Up to {count} browser visitors · {quick!.region!.toUpperCase()} · private report</p>
+              {preset?.available && preset.ready && preset.visitors <= plan.maxVisitors &&
+                <Button data-testid="preset-eu50" disabled={busy} onClick={() => void prepare('eu50')}>Review {preset.visitors} visitors in {preset.region.toUpperCase()}</Button>}
+            </form> : <Alert tone="warn" title="No test capacity available">
+              <Button size="sm" onClick={() => void reload()}>Refresh capacity</Button>
+            </Alert>}
+            {origin && <Alert tone="info" title="Verify ownership first">
+              <Button size="sm" onClick={() => onVerify(origin)}>Verify {origin}</Button>
+            </Alert>}
+            {meta.demo.enabled && <div className="quick-demo-bar">
+              <span>Built-in demo · {meta.demo.visitors} synthetic visitors</span>
+              <Button disabled={busy} icon={<Play size={14}/>} onClick={() => void runDemo()}>Start demo</Button>
+            </div>}
+          </>}
+          {(error || intentError) && <Alert tone="warn">{error || intentError}</Alert>}
         </Card>
-
-        <p className="safety-line">
-          <Shield size={13} /> Only test sites you own or are authorized to test. LoadParty automatically caps every
-          run and aborts immediately if a target starts returning errors.
-        </p>
-      </form>
-
+        <p className="safety-line"><Shield size={13}/> Use a public test page with no sensitive information. Browser captures, addresses and errors may appear in reports.</p>
+      </div>
       <aside className="panel-aside">
         <Card className="aside-card">
-          <h3 className="aside-title">What you&apos;ll get automatically</h3>
-          <ul className="aside-list">
-            <li>
-              <Check size={14} /> Launch verdict + concurrency curve
-            </li>
-            <li>
-              <Check size={14} /> p50 / p95 / p99 response latency
-            </li>
-            <li>
-              <Check size={14} /> Core Web Vitals under load (LCP, CLS, TBT)
-            </li>
-            <li>
-              <Check size={14} /> Broken API endpoints &amp; JS errors
-            </li>
-            <li>
-              <Check size={14} /> Prioritized fixes + copy-paste AI prompts
-            </li>
-          </ul>
+          <h2 className="aside-title">What this test measures</h2>
+          <p>Page loads, response times and errors from one region. Mobile devices are emulated. A browser session can share a source IP with other sessions.</p>
+          <a className="text-link" href="/sample">View an illustrative report</a>
         </Card>
       </aside>
+      <Modal open={!!review} title="Confirm this load test" onClose={() => setReview(null)} footer={<>
+        <Button onClick={() => setReview(null)}>Go back</Button>
+        <Button variant="primary" disabled={!review || !!pending} onClick={() => {
+          if (!review) return;
+          setReview(null);
+          void launch(review.url, review.mode);
+        }}>Start test</Button>
+      </>}>
+        {review && <div className="review-summary">
+          <strong>{review.url}</strong>
+          <p>{review.verified ? 'Verified origin' : 'Local development mode'} · {review.region.toUpperCase()} · {review.visitors} synthetic visitors</p>
+          <p>Target mix of {review.mobile}% emulated mobile sessions. Source IPs may be shared. {review.seconds !== undefined && <>Ramp and hold take {review.seconds}s before final sessions finish.</>}</p>
+          <p>{review.budget}. You can request a stop from the live view.</p>
+          <p>One test against your allowance. Your provider may charge for infrastructure. Only proceed if you have permission to test this page.</p>
+        </div>}
+      </Modal>
     </div>
   );
 }

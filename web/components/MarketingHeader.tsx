@@ -27,8 +27,8 @@ export function MarketingHeader() {
 
         <nav className="nav-links" aria-label="Primary">
           {onLanding ? <a href="#how-it-works">How it works</a> : <Link to="/#how-it-works">How it works</Link>}
-          {onLanding ? <a href="#ip-modes">IP modes</a> : <Link to="/#ip-modes">IP modes</Link>}
-          <Link to="/pricing">Pricing</Link>
+          {onLanding ? <a href="#ip-modes">Traffic sources</a> : <Link to="/#ip-modes">Traffic sources</Link>}
+          <Link to="/pricing">Capabilities</Link>
           <a href={GITHUB_REPO} target="_blank" rel="noopener noreferrer">
             GitHub <span className="nav-ext">↗</span>
           </a>
@@ -45,7 +45,7 @@ export function MarketingHeader() {
                 Sign in
               </Button>
               <Button to="/app" variant="primary" size="md" icon={<ArrowRight size={15} />}>
-                Run a launch test
+                Open workspace
               </Button>
             </>
           )}
@@ -74,15 +74,15 @@ export function MarketingHeader() {
           )}
           {onLanding ? (
             <a href="#ip-modes" onClick={closeMenu}>
-              IP modes
+              Traffic sources
             </a>
           ) : (
             <Link to="/#ip-modes" onClick={closeMenu}>
-              IP modes
+              Traffic sources
             </Link>
           )}
           <Link to="/pricing" onClick={closeMenu}>
-            Pricing
+            Capabilities
           </Link>
           <a href={GITHUB_REPO} target="_blank" rel="noopener noreferrer" onClick={closeMenu}>
             GitHub
@@ -98,7 +98,7 @@ export function MarketingHeader() {
                   Sign in
                 </Button>
                 <Button to="/app" variant="primary" block icon={<ArrowRight size={15} />}>
-                  Run a launch test
+                  Open workspace
                 </Button>
               </>
             )}
@@ -119,14 +119,14 @@ export function SiteFooter() {
         <div className="footer-brand">
           <Wordmark />
           <p className="footer-tagline">
-            Open-source crowd load test. Paste a URL, get 40 visitors from 40 IPs, read what broke.
+            Open-source browser load testing for sites you control.
           </p>
         </div>
         <div className="footer-cols">
           <div className="footer-col">
             <h3 className="footer-h">Product</h3>
             <Link to="/">Home</Link>
-            <Link to="/pricing">Pricing</Link>
+            <Link to="/pricing">Capabilities</Link>
             <a href="/sample">Sample report</a>
           </div>
           <div className="footer-col">

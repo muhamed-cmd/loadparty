@@ -1,3 +1,4 @@
+import { createOutbox } from './outbox.js';
 import { BRAND } from '../core/brand.js';
 import type { ClaimJobResponse, JobProgressPayload, JobSpec, RawRunData } from '../core/types.js';
 import { runJob } from '../engine/index.js';
@@ -50,7 +51,7 @@ export function resolveEchoUrl(jobEchoUrl: string, serverBase: string, override?
   return jobEchoUrl;
 }
 
-async function postWithRetry(
+export async function postWithRetry(
   url: string,
   headers: Record<string, string>,
   payload: unknown,
@@ -62,15 +63,14 @@ async function postWithRetry(
   for (let attempt = 0; attempt <= delays.length; attempt++) {
     try {
       const res = await fetch(url, {
-        method: 'POST',
+        method: 'POST', redirect:'error',
         headers,
         body,
         signal: AbortSignal.timeout(30_000),
       });
-      if (res.ok) return true;
+      if (res.ok && (await res.json() as {ok?:boolean}).ok===true) return true;
       if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
-        const text = await res.text().catch(() => '');
-        log(`${label} rejected (${res.status}): ${text.slice(0, 160)}`);
+        log(`${label} rejected (${res.status})`);
         return false;
       }
       log(`${label} attempt ${attempt + 1} HTTP ${res.status}`);
@@ -83,6 +83,20 @@ async function postWithRetry(
 }
 
 export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
+  const endpoint=new URL(opts.serverUrl);
+  if(endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname!=='/' || (endpoint.protocol!=='https:' && !(endpoint.protocol==='http:' && LOOPBACK_HOST.test(endpoint.hostname))))
+    throw new Error('Remote probe requires an HTTPS control plane.');
+  const attested=process.env.LOADPARTY_ISOLATION_ATTESTED==='1';
+  async function checkBrowser(){
+    if(!attested) return false;
+    const {launchIsolatedBrowser}=await import('../engine/browser.js');
+    const browser=await launchIsolatedBrowser(Date.now()+10000);
+    try {
+      const page=await browser.newPage();
+      return await page.evaluate(()=>document.readyState==='complete');
+    } finally {await browser.close();}
+  }
+  const canary=await checkBrowser();
   const base = opts.serverUrl.replace(/\/$/, '');
   const log =
     opts.log ??
@@ -90,6 +104,14 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
       if (opts.verbose) console.error(`[probe ${opts.name}] ${msg}`);
     });
 
+  const outbox=attested ? createOutbox(process.env.PROBE_OUTBOX_DIR||'',process.env.PROBE_OUTBOX_KEY||'',
+    endpoint.origin,opts.region+'/'+opts.name,
+    item=>postWithRetry(item.url,item.headers,item.payload,log,item.label)) : null;
+  await outbox?.flush();
+  const upload=async(...args:Parameters<typeof postWithRetry>)=>{
+    const [url,headers,payload,,label]=args;
+    return outbox?outbox.submit({url,headers,payload,label}):postWithRetry(...args);
+  };
   // Fallback env defaults for single-probe CLI processes.
   if (opts.egressSources?.length && !process.env.EGRESS_SOURCES) {
     process.env.EGRESS_SOURCES = opts.egressSources.join(',');
@@ -102,7 +124,7 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
   for (let attempt = 0; attempt < 40 && !reg; attempt++) {
     try {
       const res = await fetch(`${base}/api/probes/register`, {
-        method: 'POST',
+        method: 'POST', redirect:'error',
         headers: { 'content-type': 'application/json', 'x-probe-join-token': opts.joinToken },
         body: JSON.stringify({
           name: opts.name,
@@ -111,7 +133,7 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
           ipv6Prefix: opts.ipv6Prefix,
           egressSources: opts.egressSources,
           maxBrowsers: opts.maxBrowsers ?? 40,
-          version: opts.version ?? BRAND.version,
+          version: opts.version ?? BRAND.version,attested,canary,
         }),
         signal: AbortSignal.timeout(10_000),
       });
@@ -122,8 +144,7 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
       if (res.status === 401 || res.status === 403) {
         throw new Error(`Probe registration rejected (${res.status}). Check PROBE_JOIN_TOKEN.`);
       }
-      const text = await res.text();
-      log(`register attempt ${attempt + 1} failed: ${res.status} ${text.slice(0, 120)}`);
+      log(`register attempt ${attempt + 1} failed: ${res.status}`);
     } catch (err) {
       if (err instanceof Error && /rejected/.test(err.message)) throw err;
       log(`register attempt ${attempt + 1} error: ${err instanceof Error ? err.message : String(err)}`);
@@ -135,6 +156,8 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
   const { probeId, secret } = reg;
   const headers = { 'content-type': 'application/json', 'x-probe-id': probeId, 'x-probe-secret': secret };
   let stopped = false;
+  let checkedAt=Date.now();
+  let lostControl=false;
   let currentJobId: string | null = null;
   let wakeWaiter: (() => void) | null = null;
 
@@ -155,12 +178,18 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
 
   const sendHeartbeat = async (): Promise<void> => {
     if (stopped) return;
-    await fetch(`${base}/api/probes/heartbeat`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ currentJobId }),
-      signal: AbortSignal.timeout(8_000),
-    }).catch(() => undefined);
+    try {
+      let health:boolean|undefined;
+      if(attested && !currentJobId && Date.now()-checkedAt>240000) {
+        checkedAt=Date.now();
+        health=await checkBrowser().catch(()=>false);
+      }
+      const res=await fetch(`${base}/api/probes/heartbeat`,{
+        method:'POST', redirect:'error',headers,body:JSON.stringify({currentJobId,canary:health}),
+        signal:AbortSignal.timeout(3000)
+      });
+      if(!res.ok || (await res.json() as {abortAll?:boolean}).abortAll) lostControl=true;
+    } catch { if(currentJobId) lostControl=true; }
   };
 
   // Continuous background heartbeat keeps the probe active and extends job leases
@@ -176,16 +205,16 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
       while (!stopped) {
         try {
           await sendHeartbeat();
+          if(lostControl) throw new Error("Worker lost authorisation.");
 
           const claimRes = await fetch(`${base}/api/probes/claim`, {
-            method: 'POST',
+            method: 'POST', redirect:'error',
             headers,
             body: '{}',
             signal: AbortSignal.timeout(10_000),
           });
           if (claimRes.status === 401 || claimRes.status === 403) {
-            log('probe credentials rejected; exiting');
-            break;
+            lostControl=true;throw new Error('Probe credentials rejected');
           }
           if (!claimRes.ok) {
             await waitStoppable(1200);
@@ -202,6 +231,7 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
               : data.job;
           const job: JobSpec = { ...claimed, echoUrl: resolveEchoUrl(claimed.echoUrl, base, opts.echoUrl) };
           currentJobId = job.jobId;
+          if(job.deadlineAt<=Date.now()) throw new Error("Expired job");
           log(`claimed job ${job.jobId} (${job.region}, ${job.visitors} browser / ${job.protocolVisitors} protocol)`);
 
           let serverAbort = false;
@@ -210,11 +240,12 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
             if (stopped) return;
             try {
               const res = await fetch(`${base}/api/probes/jobs/${encodeURIComponent(job.jobId)}/abort-check`, {
-                method: 'POST',
+                method: 'POST', redirect:'error',
                 headers,
                 body: '{}',
-                signal: AbortSignal.timeout(8_000),
+                signal: AbortSignal.timeout(2_500),
               });
+              if (!res.ok) throw new Error('Control refused');
               if (res.ok) {
                 const d = (await res.json()) as { abort: boolean; reason?: string };
                 if (d.abort) {
@@ -223,7 +254,7 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
                 }
               }
             } catch {
-              /* transient */
+              serverAbort=true;abortReason='Lost control connection';
             }
           }, 900);
 
@@ -235,11 +266,12 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
                 if (stopped) return;
                 try {
                   const res = await fetch(`${base}/api/probes/jobs/${encodeURIComponent(job.jobId)}/progress`, {
-                    method: 'POST',
+                    method: 'POST', redirect:'error',
                     headers,
                     body: JSON.stringify(p),
-                    signal: AbortSignal.timeout(8_000),
+                    signal: AbortSignal.timeout(2_500),
                   });
+                  if(!res.ok) throw new Error('Control refused progress');
                   if (res.ok) {
                     const d = (await res.json()) as { abort?: boolean; reason?: string };
                     if (d.abort) {
@@ -248,10 +280,10 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
                     }
                   }
                 } catch {
-                  /* progress is best-effort */
+                  serverAbort=true; abortReason='Progress acknowledgement lost';
                 }
               },
-              shouldAbort: () => stopped || serverAbort,
+              shouldAbort: () => stopped || lostControl || serverAbort || Date.now() >= job.deadlineAt,
               log: (m) => log(m),
             });
           } catch (err) {
@@ -261,14 +293,15 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
           }
 
           if (failure || !result) {
-            log(`job ${job.jobId} failed: ${failure}`);
-            await postWithRetry(
+            log(`job ${job.jobId} failed`);
+            const accepted=await upload(
               `${base}/api/probes/jobs/${encodeURIComponent(job.jobId)}/fail`,
               headers,
-              { error: failure || 'Unknown probe error' },
+              { error: 'Worker job failed' },
               log,
               'fail upload',
             );
+            if (!accepted || opts.once) { stopped=true; throw new Error(accepted?'Worker job failed':'Failure upload unacknowledged'); }
           } else {
             result.probeId = probeId;
             result.probeName = opts.name;
@@ -278,18 +311,20 @@ export async function startProbe(opts: ProbeOptions): Promise<ProbeHandle> {
             }
             if (result.visitorsAssigned == null) result.visitorsAssigned = job.visitors + job.protocolVisitors;
             if (result.protocolVisitorsAssigned == null) result.protocolVisitorsAssigned = job.protocolVisitors;
-            await postWithRetry(
+            const accepted=await upload(
               `${base}/api/probes/jobs/${encodeURIComponent(job.jobId)}/complete`,
               headers,
               { result, status: result.aborted ? 'aborted' : 'completed' },
               log,
               'complete upload',
             );
+            if (!accepted) { stopped=true; throw new Error('Result upload unacknowledged'); }
             log(`job ${job.jobId} done (${result.browserSessions.length} sessions, aborted=${result.aborted})`);
           }
           currentJobId = null;
           if (opts.once) break;
         } catch (err) {
+          if (opts.once || stopped || lostControl || currentJobId) throw err;
           log(`loop error: ${err instanceof Error ? err.message : String(err)}`);
           await waitStoppable(1500);
         }

@@ -1,3 +1,4 @@
+import {grade, endpointGrade, pageGrade} from './policy.js';
 import type {
   CheckResult,
   CohortReport,
@@ -87,54 +88,54 @@ export function buildChecks(input: DiagnosticsInput): CheckResult[] {
   const pageOk = summary.pageSuccessRate;
   checks.push({
     name: 'Page availability',
-    status: pageOk >= 0.99 ? 'pass' : pageOk >= 0.95 ? 'warn' : 'fail',
+    status: pageGrade(pageOk),
     value: `${Math.round(pageOk * summary.sessions)}/${summary.sessions} ${summary.browserVisitors > 0 ? 'sessions' : 'checks'} loaded`,
-    detail: 'Did the main HTML document load?',
+    detail: 'At least 95% of browser attempts must load the main document.',
   });
   const failRate = summary.requestFailureRate;
   checks.push({
     name: 'Request failures',
-    status: failRate < 0.01 ? 'pass' : failRate < 0.05 ? 'warn' : 'fail',
+    status: grade('error',failRate),
     value: `${formatPercent(failRate)} (${summary.failedRequests} of ${summary.requests})`,
-    detail: 'All HTTP requests (HTML, assets, API) returning 4xx/5xx or failing at the network layer.',
+    detail: 'Approved request failures include HTTP errors, network failures and unsupported replay redirects. Failure limit 5%.',
   });
   if (summary.ttfb) {
     checks.push({
       name: 'p95 TTFB',
-      status: summary.ttfb.p95 < 1200 ? 'pass' : summary.ttfb.p95 < 2500 ? 'warn' : 'fail',
+      status: grade('ttfb',summary.ttfb.p95),
       value: formatMs(summary.ttfb.p95),
-      detail: `p50 ${formatMs(summary.ttfb.p50)} · p99 ${formatMs(summary.ttfb.p99)} · target <1.2s under load`,
+      detail: `p50 ${formatMs(summary.ttfb.p50)} · p99 ${formatMs(summary.ttfb.p99)} · limit ≤1.2s under load`,
     });
   }
   if (summary.lcpMobile) {
     checks.push({
       name: 'Mobile LCP p75',
-      status: summary.lcpMobile.p75 < 2500 ? 'pass' : summary.lcpMobile.p75 < 4000 ? 'warn' : 'fail',
+      status: grade('mobile',summary.lcpMobile.p75,summary.lcpMobile.count),
       value: formatMs(summary.lcpMobile.p75),
-      detail: `target <2.5s · ${devices.mobile.sessions} mobile-emulated sessions`,
+      detail: `limit ≤2.5s · ${devices.mobile.sessions} mobile-emulated sessions`,
     });
   }
   if (summary.lcpDesktop) {
     checks.push({
       name: 'Desktop LCP p75',
-      status: summary.lcpDesktop.p75 < 2000 ? 'pass' : summary.lcpDesktop.p75 < 3000 ? 'warn' : 'fail',
+      status: grade('desktop',summary.lcpDesktop.p75),
       value: formatMs(summary.lcpDesktop.p75),
-      detail: 'target <2.0s',
+      detail: 'limit ≤2.0s',
     });
   }
   if (summary.clsAll) {
     checks.push({
       name: 'CLS p75',
-      status: summary.clsAll.p75 < 0.1 ? 'pass' : summary.clsAll.p75 < 0.25 ? 'warn' : 'fail',
+      status: grade('cls',summary.clsAll.p75),
       value: summary.clsAll.p75.toFixed(2),
-      detail: 'target <0.10',
+      detail: 'limit ≤0.10',
     });
   }
   const top = topEndpoint(input);
   if (top && top.requests >= 5) {
     checks.push({
       name: 'Worst endpoint',
-      status: top.failureRate < 0.1 ? 'pass' : top.failureRate < 0.4 ? 'warn' : top.failureRate >= 0.8 ? 'fail' : 'warn',
+      status: endpointGrade(top),
       value: `${top.endpoint} · ${formatPercent(top.failureRate)} failed`,
       detail: `${top.failures} of ${top.requests} calls failed${Object.keys(top.statuses).length ? ` (${statusBreakdown(top.statuses)})` : ''}`,
     });
@@ -142,10 +143,10 @@ export function buildChecks(input: DiagnosticsInput): CheckResult[] {
   if (cohorts.cold.sessions >= 2 && cohorts.warm.sessions >= 2 && cohorts.cold.ttfb && cohorts.warm.ttfb) {
     const gap = cohorts.cold.ttfb.p95 / Math.max(1, cohorts.warm.ttfb.p95);
     checks.push({
-      name: 'Cold vs warm cohort',
-      status: gap < 1.5 ? 'pass' : gap < 2.2 ? 'warn' : 'fail',
-      value: `cold p95 ${formatMs(cohorts.cold.ttfb.p95)} vs warm ${formatMs(cohorts.warm.ttfb.p95)}`,
-      detail: 'First-wave cold starts and CDN misses vs steady state.',
+      name: 'Early vs later attempts',
+      status: gap > 1.5 && cohorts.cold.ttfb.p95 > 900 ? 'warn' : 'pass',
+      value: `early p95 ${formatMs(cohorts.cold.ttfb.p95)} vs later ${formatMs(cohorts.warm.ttfb.p95)}`,
+      detail: 'Observational cohorts using fresh browser contexts.',
     });
   }
   if (input.endpointOnset && Object.keys(input.endpointOnset).length && top) {
@@ -153,12 +154,26 @@ export function buildChecks(input: DiagnosticsInput): CheckResult[] {
     if (onset) {
       checks.push({
         name: 'Error onset',
-        status: onset.active > 0 && onset.active < summary.peakActive ? 'warn' : 'info',
+        status: 'info',
         value: `~${onset.active} concurrent visitors`,
         detail: `${top.endpoint} first failed ${onset.second}s into the run.`,
       });
     }
   }
+  if (summary.coverage && !summary.coverage.complete) checks.unshift({
+    name:'Workload coverage',status:'info',value:'Incomplete',detail:summary.coverage.reasons.join(' ')
+  });
+  if (summary.coverage?.omittedRequests) checks.push({name:'Scope omissions',status:'warn',
+    value:summary.coverage.omittedRequests+' requests excluded',detail:'Some page behaviour was outside the measured scope.'});
+  if (summary.ttfb?.count) {
+    const t = checks.find(c=>c.name === 'p95 TTFB')!;
+    t.detail += ' · ' + summary.ttfb.count + ' browser samples · failure limit 2,500 ms';
+  }
+  if ((summary.lcpMobile?.count ?? 0)<2 && devices.mobile.sessions) checks.push({
+    name:'Mobile coverage',status:'info',value:'Unavailable',detail:'Two qualified mobile observations are required.'
+  });
+  if (errors.jsErrors >= 3) checks.push({name:'JavaScript errors',status:'warn',value:String(errors.jsErrors)});
+  if ((summary.concurrencyRise ?? 0)>=2.5) checks.push({name:'Latency rise',status:'warn',value:summary.concurrencyRise+'×'});
   return checks;
 }
 
@@ -169,83 +184,24 @@ export function computeVerdict(input: DiagnosticsInput): Verdict {
   if (summary.sessions === 0 && summary.protocolIterations === 0) return 'inconclusive';
   if (summary.requests === 0) return 'inconclusive';
 
-  // Even one mobile-emulated sample over 4s is a real signal on a 40s/800KB page; never hide it because n=1.
-  const hasMobile = devices.mobile.sessions >= 1;
-  const top = topEndpoint(input);
-  const fail =
-    summary.pageSuccessRate < 0.95 ||
-    summary.requestFailureRate > 0.05 ||
-    (summary.ttfb != null && summary.ttfb.p95 > 2500) ||
-    (hasMobile && summary.lcpMobile != null && summary.lcpMobile.p75 > 4000) ||
-    (top != null && top.requests >= 10 && top.failureRate >= 0.8 && top.failures >= 5) ||
-    (input.aborted && !/user/i.test(input.abortReason ?? '') && summary.requestFailureRate > 0.05);
-  if (fail) return 'fail';
-
-  const caveat =
-    summary.requestFailureRate > 0.01 ||
-    (summary.ttfb != null && summary.ttfb.p95 > 1200) ||
-    (hasMobile && summary.lcpMobile != null && summary.lcpMobile.p75 > 2500) ||
-    (summary.lcpDesktop != null && summary.lcpDesktop.p75 > 2000) ||
-    (summary.clsAll != null && summary.clsAll.p75 > 0.1) ||
-    (top != null && top.requests >= 10 && top.failureRate >= 0.25) ||
-    (summary.concurrencyRise != null && summary.concurrencyRise >= 2.5) ||
-    (input.cohorts.cold.ttfb != null && input.cohorts.warm.ttfb != null && input.cohorts.cold.ttfb.p95 > Math.max(900, input.cohorts.warm.ttfb.p95 * 1.5)) ||
-    errors.jsErrors >= 3 ||
-    input.aborted;
-  return caveat ? 'caveats' : 'pass';
+  if (summary.coverage && !summary.coverage.complete) return 'inconclusive';
+  const checks = buildChecks(input);
+  if (checks.some(c=>c.status==='fail') || errors.endpoints.some(e=>endpointGrade(e)==='fail')) return 'fail';
+  return checks.some(c=>c.status==='warn') || errors.endpoints.some(e=>endpointGrade(e)==='warn') || input.aborted ? 'caveats' : 'pass';
 }
 
 function endpointFinding(input: DiagnosticsInput, ep: EndpointReport): Finding {
-  const { summary } = input;
-  const statuses = Object.entries(ep.statuses).filter(([, c]) => c > 0);
-  const has429 = (ep.statuses['429'] ?? 0) > 0;
-  const has5xx = Object.keys(ep.statuses).some((s) => Number(s) >= 500 && (ep.statuses[s] ?? 0) > 0);
   const onset = input.endpointOnset[ep.endpoint];
-  const severity: Severity = ep.failureRate >= 0.5 || (has5xx && ep.failures >= 5) ? 'high' : ep.failureRate >= 0.25 ? 'medium' : 'low';
-  const isPage = ep.endpoint === '/' || ep.endpoint === '';
-  const statusText = statusBreakdown(ep.statuses);
-
-  let cause: string;
-  if (has429 && has5xx) cause = 'a rate limit followed by server errors';
-  else if (has429) cause = 'rate limiting or a quota';
-  else if (has5xx) cause = 'server errors — often a database connection pool, function concurrency limit, or upstream timeout';
-  else cause = 'repeated request failures';
-
-  const onsetPhrase = onset ? ` First failure at ~${onset.active} concurrent visitors (${onset.second}s into the run).` : '';
-  const body = isPage
-    ? `${ep.failures} of ${ep.requests} page requests failed (${formatPercent(ep.failureRate)}), with ${statusText || 'errors'}. Visitors may have seen an error or a blank page.${onsetPhrase}`
-    : `Every visitor session calls this endpoint on load. ${ep.failures} of ${ep.requests} calls failed (${formatPercent(ep.failureRate)}): ${statusText || 'errors'}. The page still rendered, but the feature relying on it was broken for most visitors.${onsetPhrase}`;
-
-  let fix: string;
-  let prompt: string;
-  if (has429 && !has5xx) {
-    fix = `Add a short (30–60s) cache or shared store for ${ep.endpoint}, add a jittered retry and a graceful fallback UI, and raise or queue around the limit that starts at ~${onset?.active ?? 'peak'} concurrent visitors.`;
-    prompt = `Add a 30–60s cache and a jittered retry + fallback UI to ${ep.endpoint}. It returns 429 under load. Move the upstream call off the critical path or queue it, and add a test that simulates ${Math.max(40, summary.peakActive)} concurrent requests.`;
-  } else if (has5xx) {
-    fix = `Check what ${ep.endpoint} calls: database connection pool (use a pooler / raise the limit), serverless function concurrency, or upstream timeouts. Add a cache or fallback, a bounded retry with jitter, and a concurrency test.`;
-    prompt = `Fix ${ep.endpoint}, which returns ${statusText || '5xx'} when ~${onset?.active ?? 'peak'} visitors load the page concurrently. Add a short cache and graceful fallback, make retries idempotent with jitter, and check the database connection pool / serverless concurrency limit. Add an automated test for ${Math.max(40, summary.peakActive)} concurrent requests.`;
-  } else {
-    fix = `Add a short cache, retry with jitter and a graceful fallback for ${ep.endpoint}; verify its upstream quota and error handling.`;
-    prompt = `Harden ${ep.endpoint}, which failed ${ep.failures} times under a ${summary.peakActive}-visitor load test. Add a cache/fallback, jittered retry, and a test that reproduces the failure.`;
-  }
-
-  return {
-    id: `endpoint-${ep.endpoint}`,
-    severity,
-    category: isPage ? 'availability' : 'api',
-    title: isPage ? `Stop page requests from failing under load` : `Stop \`${ep.endpoint}\` from failing under load`,
-    body: `${body} Root cause looks like ${cause}.`,
-    evidence: [
-      `${ep.failures} / ${ep.requests} calls failed${ep.requests ? ` (${formatPercent(ep.failureRate)})` : ''}${statusText ? ` · ${statusText}` : ''}`,
-      ...(onset ? [`First failure at ~${onset.active} concurrent visitors · ${onset.second}s into the run`] : []),
-      `Affected all regions` + (summary.uniqueIps > 0 ? ` · ${summary.uniqueIps} source IPs` : ''),
-    ],
-    fix,
-    prompt,
-    expected: `${isPage ? 'Page' : 'Endpoint'} failure rate → <1% under the same load`,
-    effort: '1–2 hours',
-    owner: isPage ? 'infra' : 'API',
-  };
+  const evidence = [ep.failures+' / '+ep.requests+' calls failed · '+statusBreakdown(ep.statuses)];
+  if (onset) evidence.push('First observed failure at '+onset.second+'s with approximately '+onset.active+' active visitors.');
+  if (ep.affectedBrowserVisitors) evidence.push(ep.affectedBrowserVisitors+' browser visitors in '+ep.affectedRegions?.join(', ')+'.');
+  const message = ep.statuses['429'] ? 'HTTP 429 indicates throttling. Check which service issued it.'
+    : Object.keys(ep.statuses).some(v=>Number(v)>=500) ? 'Server errors were observed. Inspect upstream and application traces.' : 'Inspect the failed request traces.';
+  return {id:'endpoint-'+ep.endpoint, severity:ep.failureRate >= .5 ? 'high':'medium', category:'api',
+    title:'Stop failures on '+ep.endpoint, body:formatPercent(ep.failureRate)+' of measured calls failed. '+message,
+    evidence, fix:'Check the failing route against server logs. Only cache public responses and retry operations proven safe to repeat.',
+    prompt:'Review the recorded endpoint failures and their status codes. Identify the cause in logs before changing caching or retries. Add a regression test.',
+    owner:'API'};
 }
 
 export function buildFindings(input: DiagnosticsInput): Finding[] {
@@ -258,16 +214,11 @@ export function buildFindings(input: DiagnosticsInput): Finding[] {
       id: 'blocked',
       severity: 'high',
       category: 'blocked',
-      title: 'The target blocked the test (WAF or bot protection)',
-      body: `Many page loads were rejected before they reached your app (${input.blockedReason ?? '403/429/challenge responses'}). That usually means a firewall or bot-protection rule, not an application failure. The report cannot tell you how fast your site is until the traffic is allowed through.`,
-      evidence: [
-        `Page success rate ${formatPercent(summary.pageSuccessRate)} across ${summary.sessions} browser sessions`,
-        'Datacenter source IPs and automated browsers are commonly challenged',
-      ],
-      fix: 'Allowlist the LoadParty User-Agent or the X-LoadParty-Run header at your edge, or run the test from probes your WAF allows; then re-run. We never attempt to evade bot protection.',
-      prompt: 'Allow requests from LoadPartyBot and the X-LoadParty-Run header at our WAF/CDN for the duration of a load test, then re-run the load test.',
-      expected: 'A valid performance measurement',
-      effort: '10 minutes',
+      title: 'Main-document access was denied or challenged',
+      body: input.blockedReason ?? 'The main document was unavailable. The layer responsible is unknown.',
+      evidence: [summary.sessions+' browser attempts observed.'],
+      fix: 'Confirm authorisation and inspect origin and edge logs. A user agent or run header is not authentication.',
+      prompt: 'Check the main-document response and logs for the authorised test window. Keep access controls in place.',
       owner: 'platform',
     });
   }
@@ -291,13 +242,13 @@ export function buildFindings(input: DiagnosticsInput): Finding[] {
   }
 
   const mobileLcp = summary.lcpMobile;
-  if (devices.mobile.sessions >= 1 && mobileLcp && mobileLcp.p75 > 2500) {
-    const lcpEl = resources.lcpElements[0];
+  if (mobileLcp && mobileLcp.count >= 2 && mobileLcp.p75 > 2500) {
+    const lcpEl = resources.mobileLcpElements?.[0];
     const image = isImageElement(lcpEl?.tag, lcpEl?.label);
     const bytes = lcpEl?.bytes;
     const heavy = image && (bytes ?? 0) >= 250_000;
     const severity: Severity = mobileLcp.p75 > 3000 || (bytes ?? 0) >= 500_000 ? 'high' : 'medium';
-    const label = lcpEl?.label ?? 'the largest element';
+    const label = lcpEl?.label ?? 'unknown';
     const sizeText = bytes ? ` (${formatBytes(bytes)})` : '';
     const title = heavy
       ? `Replace the ${bytes ? formatBytes(bytes) + ' ' : ''}hero image with responsive AVIF/WebP`
@@ -307,19 +258,19 @@ export function buildFindings(input: DiagnosticsInput): Finding[] {
       severity,
       category: 'frontend',
       title,
-      body: `The mobile LCP element is ${label}${sizeText}. On Slow 4G it lands at ${formatMs(mobileLcp.p75)}; desktop LCP is ${formatMs(summary.lcpDesktop?.p75)}. ${summary.clsAll ? `CLS is ${summary.clsAll.p75.toFixed(2)}, so this is primarily ${heavy ? 'image weight' : 'render timing'}.` : ''}`,
+      body: `The most frequent recorded mobile LCP element is ${label}${sizeText}. Mobile LCP p75 was ${formatMs(mobileLcp.p75)} and desktop LCP p75 was ${formatMs(summary.lcpDesktop?.p75)}. Trace the critical path before attributing the delay.`,
       evidence: [
-        `Mobile LCP p75 ${formatMs(mobileLcp.p75)} (target <2.5s) · ${devices.mobile.sessions} mobile sessions`,
+        `Mobile LCP p75 ${formatMs(mobileLcp.p75)} (limit ≤2.5s) · ${devices.mobile.sessions} mobile sessions`,
         `Desktop LCP p75 ${formatMs(summary.lcpDesktop?.p75)} · LCP element: ${label}${sizeText}`,
         `Page weight median ${formatBytes(summary.bytesMedian)}`,
       ],
       fix: heavy
-        ? `Export AVIF/WebP at 960/1440/1920w with srcset + sizes, add fetchpriority="high" and preload the hero, keep width/height set, and target <200 KB on mobile. Do not lazy-load the LCP image.`
+        ? `Export AVIF/WebP at 960/1440/1920w with srcset + sizes, add fetchpriority="high" and preload the hero, keep width/height set, and limit ≤200 KB on mobile. Do not lazy-load the LCP image.`
         : `Find what delays the LCP element: preload it, remove render-blocking CSS/JS, defer non-critical scripts, and check fonts. Target <2.5s on Slow 4G.`,
       prompt: heavy
         ? `Optimize ${label} for mobile: export AVIF/WebP at 960/1440/1920w, use srcset + sizes, add fetchpriority="high" and a preload hint, keep width/height set. Target <200 KB on mobile; do not lazy-load the LCP image.`
         : `Improve mobile LCP (currently ${formatMs(mobileLcp.p75)}). Identify the LCP element (${label}), preload it, remove render-blocking resources, and defer non-critical JS. Target <2.5s on Slow 4G.`,
-      expected: heavy ? `Mobile LCP ${formatMs(mobileLcp.p75)} → ~1.8–2.4s` : 'Mobile LCP → <2.5s',
+      expected: 'Re-measure against the 2.5 s mobile LCP target.',
       effort: heavy ? '30–60 min' : '1–2 hours',
       owner: 'frontend',
     });
@@ -337,18 +288,16 @@ export function buildFindings(input: DiagnosticsInput): Finding[] {
       id: 'cold-start',
       severity: 'medium',
       category: 'caching',
-      title: 'Warm the first wave / cache HTML at the edge',
-      body: `The first ${cohorts.cold.sessions} sessions (cold cohort) saw p95 TTFB ${formatMs(cohorts.cold.ttfb.p95)}; warm sessions saw ${formatMs(cohorts.warm.ttfb.p95)}. That is consistent with a function cold start or cache miss on the first wave — exactly when launch-day visitors arrive.`,
+      title: 'Investigate the gap between early and later attempts',
+      body: 'Earlier attempts were slower than later attempts. Compare matching devices and regions before attributing the gap to caching.',
       evidence: [
-        `Cold cohort p95 TTFB ${formatMs(cohorts.cold.ttfb.p95)} (${cohorts.cold.sessions} sessions) vs warm ${formatMs(cohorts.warm.ttfb.p95)} (${cohorts.warm.sessions} sessions)`,
+        `Early p95 TTFB ${formatMs(cohorts.cold.ttfb.p95)} (${cohorts.cold.sessions} sessions) vs later ${formatMs(cohorts.warm.ttfb.p95)} (${cohorts.warm.sessions} sessions)`,
         resources.cacheStatuses.length
           ? `HTML cache: ${resources.cacheStatuses.map((c) => `${c.label} × ${c.count}`).join(' · ')}`
           : 'HTML cache status not exposed by the server',
       ],
-      fix: 'Cache the rendered HTML at the edge (short TTL + stale-while-revalidate), or keep the serverless function warm during launch. Add a warm-up request to your launch checklist, then run a second test.',
-      prompt: 'Cache the rendered HTML at the edge (short TTL with stale-while-revalidate) or keep the serverless function warm during launch. Add a warm-up request before launch and re-run the load test.',
-      expected: `Cold p95 ${formatMs(cohorts.cold.ttfb.p95)} → <${formatMs(Math.max(1200, cohorts.warm.ttfb.p95 * 1.2))}`,
-      effort: '1 hour',
+      fix: 'Inspect cache and timing headers for matching regions and devices. Only cache responses confirmed safe to share.',
+      prompt: 'Check response timings by device, region and cache header without assuming a cold start.',
       owner: 'platform',
     });
   }
@@ -364,11 +313,11 @@ export function buildFindings(input: DiagnosticsInput): Finding[] {
       id: 'ttfb-scaling',
       severity: 'medium',
       category: 'capacity',
-      title: 'Origin slows down as visitors arrive',
-      body: `p95 TTFB rose from ${formatMs(input.earlyP95)} at low concurrency to ${formatMs(input.peakP95)} near peak (${summary.concurrencyRise.toFixed(1)}×). The page gets slower the more people show up — a classic sign of origin, database or function concurrency limits rather than the CDN.`,
+      title: 'Browser latency rose at higher measured load',
+      body: `p95 TTFB rose from ${formatMs(input.earlyP95)} at low concurrency to ${formatMs(input.peakP95)} near peak (${summary.concurrencyRise.toFixed(1)}×). Check worker saturation, network, cache and origin traces separately before assigning a cause.`,
       evidence: [
         `p95 TTFB ${formatMs(input.earlyP95)} at low concurrency → ${formatMs(input.peakP95)} at peak (${summary.concurrencyRise.toFixed(1)}×)`,
-        `Peak concurrent browser visitors ${summary.peakActive}`,
+        `Peak active visitors ${summary.peakActive}`,
       ],
       fix: 'Check database connection pooling (use a pooler / raise the pool), serverless concurrency limits, and blocking upstream calls in HTML rendering. Cache dynamic fragments and add a queue or backpressure where appropriate.',
       prompt: 'Our p95 TTFB rises from ' + formatMs(input.earlyP95) + ' to ' + formatMs(input.peakP95) + ' under concurrent load. Audit the origin path: database connection pool, serverless concurrency limits, and blocking upstream calls. Add caching or pooling so HTML TTFB stays flat as concurrency increases.',
@@ -400,7 +349,7 @@ export function buildFindings(input: DiagnosticsInput): Finding[] {
       severity: summary.clsAll.p75 > 0.25 ? 'high' : 'medium',
       category: 'frontend',
       title: 'Fix layout shift (CLS)',
-      body: `CLS p75 is ${summary.clsAll.p75.toFixed(2)} (target <0.10). Content moves as images, fonts or widgets load, which makes the page feel broken on mobile.`,
+      body: `CLS p75 is ${summary.clsAll.p75.toFixed(2)} (limit ≤0.10). Content moves as images, fonts or widgets load, which makes the page feel broken on mobile.`,
       evidence: [`CLS p75 ${summary.clsAll.p75.toFixed(2)} across ${summary.sessions} sessions`],
       fix: 'Reserve width/height or aspect-ratio for images, embeds and ad slots; preload fonts or use font-display: optional; avoid injecting banners above existing content.',
       prompt: `Reduce CLS from ${summary.clsAll.p75.toFixed(2)} to under 0.10. Set explicit width/height or aspect-ratio on images and embeds, reserve space for late-loading widgets, and stabilize fonts.`,
@@ -420,12 +369,12 @@ export function buildFindings(input: DiagnosticsInput): Finding[] {
       id: 'third-party',
       severity: 'low',
       category: 'third-party',
-      title: 'Defer third-party scripts and trim main-thread work',
-      body: `Third-party scripts account for ${formatPercent(thirdPartyShare)} of page weight${topThird.length ? ` (${topThird.map((t) => `${t.domain} ${formatBytes(t.bytes)}`).join(', ')})` : ''}. Mobile total blocking time p75 is ${mobileTbt != null ? formatMs(mobileTbt) : 'n/a'}.`,
+      title: 'Review resource weight and observed main-thread work',
+      body: `Recorded third-party resources account for ${formatPercent(thirdPartyShare)} of page weight${topThird.length ? ` (${topThird.map((t) => `${t.domain} ${formatBytes(t.bytes)}`).join(', ')})` : ''}. Mobile total blocking time p75 is ${mobileTbt != null ? formatMs(mobileTbt) : 'n/a'}.`,
       evidence: [
         ...(topThird.length ? [`Largest third parties: ${topThird.map((t) => `${t.domain} (${formatBytes(t.bytes)})`).join(', ')}`] : []),
         ...(mobileTbt != null ? [`Mobile TBT p75 ${formatMs(mobileTbt)}`] : []),
-        ...(resources.byType.length ? [`JS bytes median: ${formatBytes(resources.byType.find((b) => b.type === 'script')?.bytes ?? 0)}`] : []),
+        ...(resources.byType.length ? [`JS bytes across attempts: ${formatBytes(resources.byType.find((b) => b.type === 'script')?.bytes ?? 0)}`] : []),
       ],
       fix: 'Load chat/analytics widgets on interaction or idle, after LCP. Self-host fonts. Review tags and remove anything not needed before launch.',
       prompt: 'Defer non-critical third-party scripts until after LCP or user interaction, self-host fonts, and remove unused tags. Re-check mobile TBT and LCP.',
@@ -459,10 +408,25 @@ export function buildFindings(input: DiagnosticsInput): Finding[] {
     }
   }
 
+  const reasons = summary.coverage?.reasons ?? [];
+  if (reasons.length) findings.unshift({
+    id:'coverage',severity:'high',category:'capacity',title:'Repeat the incomplete measurement',
+    body:'The workload or evidence did not match the accepted plan.', evidence:reasons,
+    fix:'Review the probe coverage and job outcomes before accepting any launch verdict.',
+    prompt:'Investigate missing observations before changing the target application.'
+  });
+  for (const check of buildChecks(input).filter(c=>c.status==='fail')) {
+    if (check.name==='Worst endpoint' && findings.some(f=>f.id.startsWith('endpoint-'))) continue;
+    findings.push({ id:'limit-'+check.name, severity:'high', category:'availability',
+      title:check.name+' exceeded the failure limit', body:'One synthetic run cannot establish the cause.',
+      evidence:[check.value,check.detail ?? '',summary.sessions+' browser attempts.'],
+      fix:'Compare a repeated measurement with origin logs, network timing and worker resource use.',
+      prompt:'Investigate '+check.name+' using the request traces and server logs. Confirm the result with a controlled repeat.' });
+  }
   const order: Record<Severity, number> = { high: 0, medium: 1, low: 2 };
   const unique = new Map<string, Finding>();
   for (const f of findings) if (!unique.has(f.id)) unique.set(f.id, f);
-  return [...unique.values()].sort((a, b) => order[a.severity] - order[b.severity]).slice(0, 6);
+  return [...unique.values()].sort((a, b) => order[a.severity] - order[b.severity]);
 }
 
 export function verdictLabel(verdict: Verdict): string {

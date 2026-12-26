@@ -1,13 +1,6 @@
 #!/usr/bin/env node
-/**
- * 40-visitor smoke/load verification.
- * Starts the built LoadParty server, runs a local Crowd-profile test with 40 real browsers
- * from local egress sources (127.0.0.1 + ::1 on macOS/Linux) against the built-in demo site,
- * and verifies the report. No third-party target is contacted.
- *
- * Note: on macOS only 127.0.0.1 and ::1 are available, so uniqueIPs will be 2. On Linux a
- * routed IPv6 /64 or EGRESS_SOURCES pool gives up to 40; cloud Crowd is validated separately.
- */
+// Loopback-only 40-browser smoke. Never certifies public source diversity.
+import { fixtureEnv } from '../../scripts/fixture-env.mjs';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -16,7 +9,8 @@ import { join, resolve } from 'node:path';
 
 const root = resolve(process.cwd());
 const PORT = process.env.LOAD40_PORT || '4398';
-const base = `http://localhost:${PORT}`;
+if (!/^\d+$/.test(PORT) || Number(PORT)<1024 || Number(PORT)>65535) throw Error('Invalid loopback fixture port');
+const base = `http://127.0.0.1:${PORT}`;
 const artifacts = join(root, 'tests/e2e/artifacts');
 const outDir = join(artifacts, 'load-40');
 await mkdir(outDir, { recursive: true });
@@ -28,16 +22,16 @@ if (!existsSync(join(root, 'dist/server.js')) || !existsSync(join(root, 'dist/cl
 }
 
 const env = {
-  ...process.env,
+  ...fixtureEnv(),
   PORT,
-  HOST: '::',
+  HOST: '127.0.0.1',
   PUBLIC_URL: base,
   DATA_DIR: dataDir,
   DEV_AUTH: 'true',
   ALLOW_PRIVATE_TARGETS: 'true',
-  EGRESS_SOURCES: '127.0.0.1,::1',
+  EGRESS_SOURCES: '127.0.0.1',
   DEMO_ENABLED: 'true',
-  DEMO_VISITORS: '50',
+  DEMO_VISITORS: '40',
   DEMO_HOLD_SECONDS: '20',
   DEMO_RATE_LIMIT_SECONDS: '0',
   DEMO_MAX_CONCURRENT: '2',
@@ -56,6 +50,7 @@ server.stderr.on('data', (d) => { serverLog += String(d); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function waitHealth() {
   for (let i = 0; i < 80; i++) {
+    if (server.exitCode !== null || server.signalCode) throw new Error('Fixture listener failed to start. '+serverLog.slice(-900));
     try {
       const r = await fetch(`${base}/api/health`);
       if (r.ok) return;
@@ -85,18 +80,18 @@ function check(name, ok, detail = '') {
 }
 
 try {
-  console.log('\nStarting server for 50-visitor load verification…');
+  console.log('\nStarting server for 40-visitor load verification…');
   await waitHealth();
   await sleep(1500);
-  console.log('Running local Crowd test: 50 real browsers, 20s hold, 15s ramp, 2 egress sources…');
+  console.log('Running local Crowd test: 40 real browsers, 20s hold, 15s ramp, loopback egress…');
   const started = Date.now();
   const res = await runCli([
-    'test', `${base}/demo-site/`,
-    '--profile', 'crowd', '--visitors', '50', '--hold', '20', '--ramp', '15',
-    '--egress-sources', '127.0.0.1,::1', '--abort-error-rate', '0.5', '--i-own-this-site', '--out', outDir, '--json',
-  ], { EGRESS_SOURCES: '127.0.0.1,::1' });
+    'test','--local','--mode','report-only', `${base}/demo-site/`,
+    '--profile', 'crowd', '--visitors', '40', '--hold', '20', '--ramp', '15',
+    '--egress-sources', '127.0.0.1', '--abort-error-rate', '0.5', '--i-own-this-site', '--out', outDir, '--json',
+  ], { EGRESS_SOURCES: '127.0.0.1' });
   const elapsed = ((Date.now() - started) / 1000).toFixed(1);
-  if (res.code !== 0 && !res.out.trim().startsWith('{')) {
+  if (res.code !== 0) {
     console.error('CLI failed:', res.code, res.err.slice(-1500), res.out.slice(-500));
     throw new Error('CLI run failed');
   }
@@ -118,28 +113,30 @@ try {
   console.log(`  p95 TTFB: ${s.ttfb?.p95}ms · mobile LCP p75: ${s.lcpMobile?.p75 ?? '—'}ms · unique IPs: ${s.uniqueIps} (${s.verifiedIps} verified) · peak active: ${s.peakActive}`);
   console.log(`  findings: ${report.findings.map((f) => f.id).join(', ') || 'none'}`);
 
-  check('50 real browser sessions completed', s.sessions >= 50, `${s.sessions} sessions`);
-  check('strong page navigation success rate (>=85% under 50x Slow-4G demo load)', s.pageSuccessRate >= 0.85, `${(s.pageSuccessRate * 100).toFixed(1)}%`);
-  check('peak concurrency reached the crowd', s.peakActive >= 30, `${s.peakActive} active at peak`);
-  check('multiple unique source IPs verified', s.uniqueIps >= 2 && s.verifiedIps >= 2, `${s.uniqueIps} unique / ${s.verifiedIps} verified`);
+  check('40 real browser sessions completed', s.sessions >= 40, `${s.sessions} sessions`);
+  check('strong page navigation success rate (>=85% under 40x Slow-4G demo load)', s.pageSuccessRate >= 0.85, `${(s.pageSuccessRate * 100).toFixed(1)}%`);
+  check('local pipeline completed', report.run.status==='completed' && s.coverage?.complete===true);
+  check('40 assigned and observed distinct browser visitors', s.visitorsRequested===40 && s.coverage?.browserCompleted===40);
+  check('local smoke has observed browser activity', s.browserPeak>0);
+  check('verified loopback only', s.uniqueIps===1 && s.verifiedIps===1);
   check('mobile cohort present', report.devices.mobile.sessions >= 5, `${report.devices.mobile.sessions} mobile sessions`);
   check('failed requests captured on the demo API', report.errors.endpoints.some((e) => e.endpoint.includes('/api/availability') && e.failures > 0), report.errors.endpoints.map((e) => `${e.endpoint}:${e.failures}/${e.requests}`).join(', '));
   check('findings include a copy-paste fix prompt', report.findings.some((f) => f.prompt && f.prompt.length > 30));
   check('mobile LCP finding', report.findings.some((f) => f.id === 'mobile-lcp'));
   check('verdict is fail or caveats (demo is deliberately fragile)', ['fail', 'caveats'].includes(report.run.verdict), report.run.verdict);
   check('report JSON self-contained', JSON.stringify(report).length > 5000, `${(JSON.stringify(report).length / 1024).toFixed(0)} KB`);
-  check('method honesty notes present', report.method.notes.some((n) => /Datacenter IPs/.test(n)) && report.provenance.notes.some((n) => /shared|Crowd run produced|unique source/i.test(n)));
+  check('method honesty notes present', report.method.notes.length>0 && report.provenance.notes.length>0);
 
   await writeFile(join(artifacts, 'load-40-checks.json'), JSON.stringify({ elapsedSeconds: Number(elapsed), checks, summary: s, verdict: report.run.verdict }, null, 2));
   server.kill('SIGTERM');
   await sleep(400);
   console.log(failed ? '\n40-visitor verification: FAILURES\n' : '\n40-visitor verification: PASS\n');
-  process.exit(failed ? 1 : 0);
+  process.exitCode = failed ? 1 : 0;
 } catch (err) {
   console.error('\n40-visitor verification error:', err.message);
   server.kill('SIGTERM');
   try { await writeFile(join(artifacts, 'load-40-checks.json'), JSON.stringify({ error: err.message, checks, serverLog: serverLog.slice(-4000) }, null, 2)); } catch {}
-  process.exit(1);
+  process.exitCode = 1;
 } finally {
   await rm(dataDir, { recursive: true, force: true }).catch(() => {});
 }

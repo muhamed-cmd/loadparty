@@ -41,7 +41,7 @@ export function verifySession(cookie: string, secret: string, now = Date.now()):
   if (parts.length !== 3) return null;
   const [userId, expStr, sig] = parts as [string, string, string];
   const exp = Number(expStr);
-  if (!userId || !Number.isFinite(exp) || exp < now) return null;
+  if (!userId || !Number.isFinite(exp) || exp <= now) return null;
   const expected = hmac(secret, `${userId}.${expStr}`);
   const a = Buffer.from(sig);
   const b = Buffer.from(expected);
@@ -49,9 +49,10 @@ export function verifySession(cookie: string, secret: string, now = Date.now()):
   return { userId };
 }
 
-export function setSessionCookie(c: Context, userId: string, config: Config): void {
+export function setSessionCookie(c: Context, userId: string, config: Config, db?: Db): void {
   const secret = config.sessionSecret;
-  const value = signSession(userId, secret);
+  const value = db ? randomToken(32) : signSession(userId, secret);
+  db?.prepare('INSERT INTO sessions VALUES(?,?,?)').run(hmac(secret, value), userId, Date.now()+SESSION_TTL_MS);
   const secure = config.publicUrl.startsWith('https://');
   c.header(
     'Set-Cookie',
@@ -60,7 +61,9 @@ export function setSessionCookie(c: Context, userId: string, config: Config): vo
   );
 }
 
-export function clearSessionCookie(c: Context, config: Config): void {
+export function clearSessionCookie(c: Context, config: Config, db?: Db): void {
+  const raw = parseCookies(c.req?.header?.('cookie'))[BRAND.sessionCookie];
+  if (db && raw) db.prepare('DELETE FROM sessions WHERE digest=?').run(hmac(config.sessionSecret,raw));
   const secure = config.publicUrl.startsWith('https://');
   c.header(
     'Set-Cookie',
@@ -96,7 +99,12 @@ export function resolveAuth(c: Context, db: Db, config: Config): ResolvedAuth {
     if (raw.startsWith(BRAND.tokenPrefix)) {
       const hash = sha256Hex(raw);
       const row = db.prepare('SELECT * FROM api_tokens WHERE token_hash = ?').get(hash) as unknown as TokenRow | undefined;
-      if (row) {
+      const method = c.req.method || 'GET';
+      const path = c.req.path || '';
+      const allowed = method === 'GET' ? !path.startsWith('/api/tokens') :
+        row?.scope === 'run' && ((method === 'POST' && (/^\/api\/(quick-test|tests|demo|runs\/[^/]+\/abort)$/.test(path))) ||
+        (method === 'DELETE' && path.startsWith('/api/intents/')));
+      if (row && allowed && row.expires_at > Date.now()) {
         const user = db.prepare('SELECT * FROM users WHERE id = ?').get(row.user_id) as unknown as UserRow | undefined;
         if (user && isOwnerUser(config, user)) {
           db.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').run(Date.now(), row.id);
@@ -109,7 +117,8 @@ export function resolveAuth(c: Context, db: Db, config: Config): ResolvedAuth {
   const cookies = parseCookies(c.req.header('cookie'));
   const raw = cookies[BRAND.sessionCookie];
   if (raw) {
-    const session = verifySession(raw, config.sessionSecret);
+    const session = db.prepare('SELECT user_id AS userId FROM sessions WHERE digest=? AND expires_at>?')
+      .get(hmac(config.sessionSecret,raw), Date.now()) as {userId:string} | undefined;
     if (session) {
       const user = db.prepare('SELECT * FROM users WHERE id = ?').get(session.userId) as unknown as UserRow | undefined;
       if (user && isOwnerUser(config, user)) return { user, via: 'cookie' };
@@ -139,21 +148,23 @@ export function createApiToken(
   db: Db,
   userId: string,
   name: string,
-): { token: string; tokenInfo: { id: string; name: string; prefix: string; createdAt: string } } {
+  scope: 'read' | 'run' = 'run',
+) {
+  const expiresAt = Date.now()+30*86400000;
   const clean = name.trim().slice(0, 60) || 'CLI token';
   const token = `${BRAND.tokenPrefix}${randomToken(24)}`;
   const id = newId('tok');
   const prefix = token.slice(0, 10);
   const now = Date.now();
-  db.prepare('INSERT INTO api_tokens(id, user_id, name, prefix, token_hash, created_at) VALUES (?,?,?,?,?,?)').run(
+  db.prepare('INSERT INTO api_tokens(id, user_id, name, prefix, token_hash, created_at,scope,expires_at) VALUES (?,?,?,?,?,?,?,?)').run(
     id,
     userId,
     clean,
     prefix,
     sha256Hex(token),
-    now,
+    now, scope, expiresAt,
   );
-  return { token, tokenInfo: { id, name: clean, prefix, createdAt: new Date(now).toISOString() } };
+  return { token, tokenInfo: { id, scope, expiresAt:new Date(expiresAt).toISOString(), name: clean, prefix, createdAt: new Date(now).toISOString() } };
 }
 
 export function listApiTokens(db: Db, userId: string) {
@@ -162,6 +173,7 @@ export function listApiTokens(db: Db, userId: string) {
     id: r.id,
     name: r.name,
     prefix: r.prefix,
+    scope:r.scope, expiresAt:new Date(r.expires_at).toISOString(),
     createdAt: new Date(r.created_at).toISOString(),
     lastUsedAt: r.last_used_at ? new Date(r.last_used_at).toISOString() : undefined,
   }));
@@ -279,7 +291,7 @@ export function authenticateProbe(c: Context, db: Db): ProbeRow | null {
   const secret = c.req.header('x-probe-secret');
   if (!id || !secret) return null;
   const row = db.prepare('SELECT * FROM probes WHERE id = ?').get(id) as unknown as ProbeRow | undefined;
-  if (!row) return null;
+  if (!row || !['active','stale'].includes(row.status)) return null;
   const hash = sha256Hex(secret);
   const a = Buffer.from(hash);
   const b = Buffer.from(row.secret_hash);

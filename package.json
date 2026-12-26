@@ -1,7 +1,7 @@
 {
   "name": "loadparty",
-  "version": "0.1.0",
-  "description": "Open-source crowd load test: 40 real visitors from different IPs, a plain-English launch report.",
+  "version": "0.2.0",
+  "description": "Authorised synthetic browser tests and diagnostic reports",
   "license": "Apache-2.0",
   "type": "module",
   "private": false,
@@ -20,14 +20,20 @@
     "dist",
     "public",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "docs/OPERATIONS.md",
+    "docs/BILLING.md",
+    "docs/API.md",
+    "docs/METHODOLOGY.md",
+    "docs/HOSTING.md",
+    "E2E-VERIFICATION.md"
   ],
   "engines": {
-    "node": ">=22.5"
+    "node": ">=24.24.0 <25"
   },
   "scripts": {
     "dev": "node scripts/dev.mjs",
-    "dev:server": "tsx src/server/index.ts",
+    "dev:server": "tsx src/server/main.ts",
     "dev:web": "vite",
     "build": "rm -rf dist && pnpm run build:web && pnpm run build:node",
     "build:web": "vite build",
@@ -42,11 +48,12 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "node tests/e2e/run-e2e.mjs",
-    "test:all": "pnpm run typecheck && pnpm run test && pnpm run build && pnpm run test:e2e && pnpm run test:integrations && pnpm run test:load",
+    "test:all": "pnpm run test:delivery && pnpm run typecheck && pnpm run test && pnpm run build && pnpm run test:e2e && pnpm run test:integrations && pnpm run test:load",
     "demo": "node scripts/demo.mjs",
     "test:load": "node tests/e2e/load-40.mjs",
     "test:integrations": "node tests/e2e/action-cli.mjs",
-    "test:private": "vitest run tests/integration/private.test.ts"
+    "test:private": "vitest run tests/integration/private.test.ts",
+    "test:delivery": "node --import tsx --test tests/ops/*.test.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^1.19.6",
@@ -68,5 +75,6 @@
     "typescript": "^5.9.3",
     "vite": "^7.2.2",
     "vitest": "^4.0.8"
-  }
+  },
+  "packageManager": "pnpm@11.9.0"
 }

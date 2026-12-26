@@ -43,6 +43,7 @@ export function fakeResult(job: JobSpec, opts: { aborted?: boolean; count?: numb
   const start = Date.now() - 5000;
   const sessions = Array.from({ length: count }, (_, i) => ({
     id: `fake-${i}`,
+    mobileControls: i % 3===0 ? {device:true,cpu:true,network:true}:undefined,
     visitorIndex: job.visitorStart + i,
     sessionIndex: 0,
     device: i % 3 === 0 ? 'mobile' as const : 'desktop' as const,
@@ -80,7 +81,7 @@ export function fakeResult(job: JobSpec, opts: { aborted?: boolean; count?: numb
     abortReason: opts.aborted ? 'Aborted by user' : undefined,
     ipModeRequested: job.ipMode,
     ipModeUsed: 'probe',
-    visitorsAssigned: job.visitors,
+    visitorsAssigned: job.visitors+job.protocolVisitors,browserVisitorsAssigned:job.visitors,
     protocolVisitorsAssigned: job.protocolVisitors,
     browserSessions: sessions,
     protocol: null,

@@ -3,12 +3,12 @@ import { defineConfig } from 'tsup';
 export default defineConfig([
   {
     entry: {
-      server: 'src/server/index.ts',
+      server: 'src/server/main.ts',
       cli: 'src/cli/index.ts',
       probe: 'src/probe/cli.ts',
     },
     format: ['esm'],
-    target: 'node22',
+    target: 'node24',
     platform: 'node',
     outDir: 'dist',
     clean: false,

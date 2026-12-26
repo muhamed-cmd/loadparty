@@ -9,24 +9,24 @@
   --ink: #0d1526;
   --ink-2: #263248;
   --muted: #5d6879;
-  --faint: #8b95a6;
+  --faint: #546176;
   --line: #e5e8ef;
   --line-2: #eef0f5;
   --bg: #f4f5f9;
   --card: #ffffff;
-  --brand: #6254f5;
+  --brand: #4c3ed1;
   --brand-2: #8f83ff;
   --brand-soft: #efedff;
-  --green: #0e9a63;
+  --green: #07653f;
   --green-soft: #e6f7ef;
   --green-line: #bfead5;
-  --amber: #b87500;
+  --amber: #795100;
   --amber-soft: #fff4dc;
   --amber-line: #f3ddae;
-  --red: #cf3d3d;
+  --red: #ad2828;
   --red-soft: #fdecec;
   --red-line: #f3c6c6;
-  --blue: #2563eb;
+  --blue: #1d4ed8;
   --blue-soft: #eaf1ff;
   --indigo-soft: #efedff;
   --indigo-line: #d9d4ff;
@@ -487,7 +487,7 @@ button {
 }
 
 .alert-warn .alert-icon {
-  color: #b87500;
+  color: #795100;
 }
 
 .alert-error {
@@ -3487,4 +3487,35 @@ button {
   .preset-row .btn {
     width: 100%;
   }
+}
+
+
+/* Preserve the same reading order and visible actions on narrow screens. */
+.preview-frame { display: block; color: var(--ink); }
+.preview-stage { aspect-ratio: auto; }
+.report-fallback { position: static; }
+.report-fallback .rf-chart { height: auto; width: 100%; }
+.hero-copy, .hero-visual, .card, .chart-wrap, .steps > *, .token-card, .domain-card, .run-card { min-width: 0; }
+.panel-aside { order: 0; }
+.panel-main, .modal, .alert-body, .token-value, .token-card, .domain-card, .run-card, .run-header, .steps { overflow-wrap: anywhere; }
+.alert-body pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.btn { white-space: normal; overflow-wrap: anywhere; }
+.run-card-actions, .token-plaintext-head, .token-card, .run-header-actions, .modal-foot { flex-wrap: wrap; }
+.run-card-actions { justify-content: flex-end; }
+.chart-wrap details { margin-top: 16px; }
+.chart-wrap .table-wrap { max-height: 220px; overflow: auto; }
+.chart-wrap .compare-table { min-width: 0; }
+.review-summary strong { overflow-wrap: anywhere; font-family: var(--mono); }
+.step p { color: var(--muted); }
+.auth-wrap { max-width: 100%; }
+@media (max-width: 640px) {
+  .app-header { position: static; }
+  .app-user-name { max-width: 100px; }
+  .app-nav-item { padding: 8px; }
+  .footer-cols { flex-wrap: wrap; }
+  .run-card-actions { justify-content: flex-start; }
+  .panel-aside .aside-card, .token-create .field { min-width: 0; }
+  .run-grid, .app-main, .run-chart-card { min-width: 0; }
+  .token-card { align-items: flex-start; flex-direction: column; }
+  .timeline-label { overflow-wrap: anywhere; }
 }

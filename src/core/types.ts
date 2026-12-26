@@ -55,7 +55,7 @@ export interface ResolvedProfile {
 export interface PlanLimits {
   name: PlanName;
   label: string;
-  priceMonthly: number;
+  priceMonthly: number | null;
   priceLabel: string;
   maxVisitors: number;
   maxHoldSeconds: number;
@@ -111,6 +111,9 @@ export interface JobSpec {
 }
 
 export interface SessionError {
+  atMs?: number;
+  endpoint?: string;
+  active?: number;
   kind: 'http' | 'js' | 'network' | 'timeout' | 'console';
   status?: number;
   url?: string;
@@ -126,6 +129,9 @@ export interface ResourceItem {
 }
 
 export interface BrowserSession {
+  mobileControls?: { device: boolean; cpu: boolean; network: boolean };
+  omittedRequests?: number;
+  challengeConfirmed?: boolean;
   id: string;
   visitorIndex: number;
   sessionIndex: number;
@@ -160,11 +166,12 @@ export interface BrowserSession {
     loadMs?: number;
     lcpSizeBytes?: number;
   };
-  lcpElement?: { tag: string; url?: string; text?: string; sizeBytes?: number };
+  lcpElement?: { tag: string; url?: string; text?: string; sizeBytes?: number; paintedArea?: number };
   requests: {
     total: number;
     failed: number;
     bytes: number;
+    unknownBytes?: number;
     byType: Record<string, { count: number; bytes: number }>;
     endpoints: Record<string, { requests: number; failed: number; statuses: Record<string, number> }>;
     thirdParties: { domain: string; count: number; bytes: number; timeMs: number }[];
@@ -176,6 +183,10 @@ export interface BrowserSession {
 }
 
 export interface ProtocolSummary {
+  visitorIds?: number[];
+  completedVisitorIds?: number[];
+  htmlHistogram?: Record<string, number>;
+  omittedRequests?: number;
   iterations: number;
   requests: number;
   failed: number;
@@ -188,6 +199,9 @@ export interface ProtocolSummary {
 }
 
 export interface TimeBucket {
+  browserActive?: number;
+  replayActive?: number;
+  inFlight?: number;
   /** Seconds since test start. */
   t: number;
   active: number;
@@ -207,6 +221,11 @@ export interface EgressInfo {
 
 /** Raw output uploaded by a probe for one job. */
 export interface RawRunData {
+  schemaVersion?: 2;
+  browserVisitorsAssigned?: number;
+  setupStartedAt?: number;
+  omittedRequests?: number;
+  synced?: boolean;
   jobId: string;
   probeId: string;
   probeName?: string;
@@ -266,6 +285,10 @@ export interface Percentiles {
 }
 
 export interface ReportTimePoint {
+  browserActive?: number;
+  replayActive?: number;
+  inFlight?: number;
+  samples?: number;
   t: number;
   active: number;
   rps: number;
@@ -274,6 +297,10 @@ export interface ReportTimePoint {
 }
 
 export interface RegionReport {
+  browserAssigned?: number;
+  replayAssigned?: number;
+  browserCompleted?: number;
+  replayCompleted?: number;
   region: string;
   visitors: number;
   sessions: number;
@@ -300,6 +327,7 @@ export interface DeviceReport {
 }
 
 export interface CohortReport {
+  strata?: { region:string;device:DeviceClass;sessions:number;p95Ms:number|null }[];
   sessions: number;
   ttfb: Percentiles | null;
   lcp: Percentiles | null;
@@ -314,6 +342,8 @@ export interface ErrorBreakdownItem {
 }
 
 export interface EndpointReport {
+  affectedRegions?: string[];
+  affectedBrowserVisitors?: number;
   endpoint: string;
   requests: number;
   failures: number;
@@ -392,6 +422,25 @@ export interface ReportRunInfo {
 }
 
 export interface ReportSummary {
+  coverage?: {
+    complete: boolean;
+    reasons: string[];
+    browserAssigned: number;
+    replayAssigned: number;
+    browserStarted: number;
+    browserCompleted: number;
+    replayStarted: number;
+    replayCompleted: number;
+    attempts: number;
+    firstTrySuccesses: number;
+    eventualSuccesses: number;
+    logicalSessions: number;
+    omittedRequests: number;
+  };
+  lowP95?: number | null;
+  peakP95?: number | null;
+  browserPeak?: number;
+  replayPeak?: number;
   visitorsRequested: number;
   protocolIterations: number;
   protocolRequests: number;
@@ -434,6 +483,9 @@ export interface ErrorReport {
 }
 
 export interface ResourcesReport {
+  mobileLcpElements?: { label: string; count: number; bytes?: number; tag?: string }[];
+  byDevice?: Record<DeviceClass, { bytesMedian: number | null; mediansByType: Record<string, number | null> }>;
+  unknownSizes?: number;
   byType: { type: string; count: number; bytes: number }[];
   thirdParties: { domain: string; count: number; bytes: number; timeMs: number }[];
   slowest: ResourceItem[];
@@ -519,6 +571,8 @@ export interface MetaResponse {
   auth: { devAuth: boolean; github: boolean; privateMode?: boolean; devAuthCodeRequired?: boolean };
   demo: { enabled: boolean; visitors: number; holdSeconds: number; url?: string };
   quickTest?: {
+    region?: string;
+    capacity?: number;
     enabled: boolean;
     requireDomainVerification: boolean;
     allowAnonymous: boolean;
@@ -536,6 +590,7 @@ export type QuickPresetName = 'eu50';
 export type FleetState = 'none' | 'unknown' | 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
 
 export interface QuickPresetPublic {
+  rampSeconds?:number; holdSeconds?:number;
   name: QuickPresetName;
   label: string;
   region: string;
@@ -599,6 +654,7 @@ export interface CreateTestInput {
 }
 
 export interface TestRunPublic {
+  deadlineAt?: string;
   id: string;
   slug: string;
   url: string;
@@ -621,6 +677,9 @@ export interface TestRunPublic {
 }
 
 export interface RunProgress {
+  windowRequests?: number;
+  windowErrors?: number;
+  windowTtfb?: number[];
   t: number;
   active: number;
   rps: number;
@@ -665,6 +724,9 @@ export interface ClaimJobResponse {
 }
 
 export interface JobProgressPayload {
+  windowRequests?: number;
+  windowErrors?: number;
+  windowTtfb?: number[];
   t: number;
   active: number;
   rps: number;

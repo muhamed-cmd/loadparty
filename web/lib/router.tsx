@@ -1,3 +1,4 @@
+import { safeDecode } from './review';
 import {
   createContext,
   useCallback,
@@ -27,7 +28,6 @@ const STATIC_PUBLIC_PATHS = new Set([
   '/sample/',
   '/demo-site',
   '/favicon.svg',
-  '/preview-report.png',
   '/sample-report.html',
   '/robots.txt',
   '/llms.txt',
@@ -55,10 +55,10 @@ export function isExternal(href: string): boolean {
 
 function scrollAfterNav(hash: string): void {
   if (hash && hash.length > 1) {
-    const id = decodeURIComponent(hash.slice(1));
+    const id = safeDecode(hash.slice(1));
     window.requestAnimationFrame(() => {
       const el = document.getElementById(id);
-      if (el) el.scrollIntoView({ behavior: 'smooth' });
+      if (el) el.scrollIntoView({ behavior: 'auto' });
       else window.scrollTo({ top: 0, behavior: 'auto' });
     });
     return;

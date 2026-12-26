@@ -246,6 +246,7 @@ export async function validateRedirectChain(
       if (res.status >= 300 && res.status < 400 && location) {
         redirected = true;
         const nextUrl = new URL(location, current).toString();
+        if (policy.sameSiteHost && new URL(nextUrl).origin!==new URL(url).origin) throw new SafetyError('CROSS_ORIGIN_REDIRECT','Origin change is not authorised.');
         await validateTarget(nextUrl, policy);
         current = nextUrl;
         continue;
@@ -280,6 +281,7 @@ export async function safeFetchText(
     const location = res.headers.get('location');
     if (res.status >= 300 && res.status < 400 && location) {
       current = new URL(location, current).toString();
+      if (policy.sameSiteHost && new URL(current).origin!==new URL(rawUrl).origin) throw new SafetyError('CROSS_ORIGIN_REDIRECT','Verification requires the exact origin.');
       continue;
     }
     return { finalUrl: current, status: res.status, text: res.body.toString('utf8'), headers: res.headers };

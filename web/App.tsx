@@ -1,3 +1,4 @@
+import { safeDecode } from './lib/review';
 import { useEffect } from 'react';
 import { ToastProvider } from './components/Toast';
 import { AuthProvider } from './lib/auth';
@@ -21,16 +22,18 @@ function Routes() {
   const pathname = normalizeRoutePath(path);
 
   useEffect(() => {
+    const title = document.querySelector('h1')?.textContent?.trim();
+    document.title = title ? title + ' · LoadParty' : 'LoadParty';
     if (window.location.hash && window.location.hash.length > 1) {
-      const id = decodeURIComponent(window.location.hash.slice(1));
+      const id = safeDecode(window.location.hash.slice(1));
       const el = document.getElementById(id);
       if (el) {
-        el.scrollIntoView({ behavior: 'smooth' });
+        el.scrollIntoView({ behavior: 'auto' });
         return;
       }
     }
     window.scrollTo({ top: 0, behavior: 'auto' });
-  }, [pathname]);
+  }, [path, pathname]);
 
   if (pathname === '/') return <Landing />;
   if (pathname === '/login') return <Login />;
@@ -38,8 +41,8 @@ function Routes() {
   if (pathname === '/app') return <Dashboard />;
 
   if (pathname.startsWith('/app/runs/')) {
-    const id = decodeURIComponent(pathname.slice('/app/runs/'.length));
-    if (id && !id.includes('/')) return <LiveRun id={id} />;
+    const id = safeDecode(pathname.slice('/app/runs/'.length));
+    if (/^[\w-]{1,128}$/.test(id)) return <LiveRun id={id} key={id} />;
   }
 
   return <NotFound />;

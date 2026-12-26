@@ -8,55 +8,6 @@ let port = 0;
 let token = 'lpv_test_token_123';
 let mode: 'meta' | 'well-known' | 'none' | 'cross-redirect' = 'meta';
 
-beforeAll(async () => {
-  server = createServer((req, res) => {
-    if (req.url === '/.well-known/loadparty.txt' && mode === 'well-known') {
-      res.writeHead(200, { 'content-type': 'text/plain' });
-      res.end(token);
-      return;
-    }
-    if (req.url === '/.well-known/loadparty.txt' && mode === 'none') {
-      res.writeHead(200, { 'content-type': 'text/plain' });
-      res.end(`${token}_spoofed_suffix`);
-      return;
-    }
-    if (req.url === '/' && mode === 'meta') {
-      res.writeHead(200, { 'content-type': 'text/html' });
-      res.end(`<html><head><meta name="loadparty-site-verification" content="${token}"></head><body>ok</body></html>`);
-      return;
-    }
-    if (req.url === '/' && mode === 'cross-redirect') {
-      res.writeHead(302, { location: `http://127.0.0.1:${port}/spoofed-meta` });
-      res.end();
-      return;
-    }
-    if (req.url === '/spoofed-meta') {
-      res.writeHead(200, { 'content-type': 'text/html' });
-      res.end(`<html><head><meta name="loadparty-site-verification" content="${token}"></head><body>spoof</body></html>`);
-      return;
-    }
-    if (req.url === '/redirect') {
-      res.writeHead(302, { location: '/final' });
-      res.end();
-      return;
-    }
-    if (req.url === '/final') {
-      res.writeHead(200, { 'content-type': 'text/html' });
-      res.end('<html>final</html>');
-      return;
-    }
-    res.writeHead(404);
-    res.end('nope');
-  });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-  const addr = server.address();
-  port = typeof addr === 'object' && addr ? addr.port : 0;
-});
-
-afterAll(async () => {
-  await new Promise<void>((r) => server.close(() => r()));
-});
-
 describe('private address detection', () => {
   it('blocks loopback, RFC1918, link-local, ULA, metadata, and IPv4-embedded IPv6 ranges', () => {
     for (const ip of [
@@ -134,6 +85,56 @@ describe('domain verification', () => {
     expect(i.wellKnown.path).toBe('/.well-known/loadparty.txt');
   });
 
+  describe('owned HTTP receiver',()=>{
+beforeAll(async () => {
+  server = createServer((req, res) => {
+    if (req.url === '/.well-known/loadparty.txt' && mode === 'well-known') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(token);
+      return;
+    }
+    if (req.url === '/.well-known/loadparty.txt' && mode === 'none') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(`${token}_spoofed_suffix`);
+      return;
+    }
+    if (req.url === '/' && mode === 'meta') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<html><head><meta name="loadparty-site-verification" content="${token}"></head><body>ok</body></html>`);
+      return;
+    }
+    if (req.url === '/' && mode === 'cross-redirect') {
+      res.writeHead(302, { location: `http://127.0.0.1:${port}/spoofed-meta` });
+      res.end();
+      return;
+    }
+    if (req.url === '/spoofed-meta') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<html><head><meta name="loadparty-site-verification" content="${token}"></head><body>spoof</body></html>`);
+      return;
+    }
+    if (req.url === '/redirect') {
+      res.writeHead(302, { location: '/final' });
+      res.end();
+      return;
+    }
+    if (req.url === '/final') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<html>final</html>');
+      return;
+    }
+    res.writeHead(404);
+    res.end('nope');
+  });
+  await new Promise<void>((r,reject) => {server.once('error',reject);server.listen(0, '127.0.0.1', () => r());});
+  const addr = server.address();
+  port = typeof addr === 'object' && addr ? addr.port : 0;
+});
+
+afterAll(async () => {
+  await new Promise<void>((r) => server.close(() => r()));
+});
+
   it('verifies via meta tag', async () => {
     mode = 'meta';
     const res = await verifyDomain({ hostname: 'localhost', origin: `http://localhost:${port}`, token }, { allowPrivateTargets: true });
@@ -162,6 +163,7 @@ describe('domain verification', () => {
     const fetched = await safeFetchText(`http://127.0.0.1:${port}/redirect`, { allowPrivateTargets: true });
     expect(fetched.finalUrl).toContain('/final');
     expect(fetched.text).toContain('final');
+  });
   });
   it('never fetches private URLs when private targets are disallowed', async () => {
     mode = 'meta';

@@ -31,7 +31,9 @@ interface TestOpts {
   json?: boolean;
   open?: boolean;
   iOwnThisSite?: boolean;
-  noWait?: boolean;
+  wait?: boolean;
+  waitSeconds?: string;
+  mode?: string;
   abortErrorRate?: string;
   abortP95?: string;
   budgetP95Ttfb?: string;
@@ -43,39 +45,40 @@ interface TestOpts {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const errOut = (msg: string) => process.stderr.write(msg);
 
-export function evaluateBudgets(
-  report: RunReport,
-  opts: { budgetP95Ttfb?: string; budgetLcpMobile?: string; budgetErrorRate?: string; failOnCaveats?: boolean },
-): { ok: boolean; failures: string[] } {
-  const failures: string[] = [];
-  const p95 = report.summary.ttfb?.p95;
-  const lcp = report.summary.lcpMobile?.p75 ?? report.summary.lcpDesktop?.p75;
-  const err = report.summary.requestFailureRate;
-  if (opts.budgetP95Ttfb != null && opts.budgetP95Ttfb !== '') {
-    const limit = Number(opts.budgetP95Ttfb);
-    if (!Number.isFinite(limit) || limit < 0) failures.push(`invalid p95 TTFB budget: ${opts.budgetP95Ttfb}`);
-    else if (p95 == null) failures.push(`p95 TTFB unavailable (budget ${formatMs(limit)})`);
-    else if (p95 > limit) failures.push(`p95 TTFB ${formatMs(p95)} > budget ${formatMs(limit)}`);
-  }
-  if (opts.budgetLcpMobile != null && opts.budgetLcpMobile !== '') {
-    const limit = Number(opts.budgetLcpMobile);
-    if (!Number.isFinite(limit) || limit < 0) failures.push(`invalid mobile LCP budget: ${opts.budgetLcpMobile}`);
-    else if (lcp == null) failures.push(`mobile LCP p75 unavailable (budget ${formatMs(limit)})`);
-    else if (lcp > limit) failures.push(`mobile LCP p75 ${formatMs(lcp)} > budget ${formatMs(limit)}`);
-  }
-  if (opts.budgetErrorRate != null && opts.budgetErrorRate !== '') {
-    const pctLimit = Number(opts.budgetErrorRate);
-    if (!Number.isFinite(pctLimit) || pctLimit < 0) failures.push(`invalid error rate budget: ${opts.budgetErrorRate}`);
-    else {
-      const limit = pctLimit / 100;
-      if (err == null || !Number.isFinite(err)) failures.push(`request failure rate unavailable (budget ${formatPercent(limit)})`);
-      else if (err > limit) failures.push(`request failure rate ${formatPercent(err)} > budget ${formatPercent(limit)}`);
-    }
-  }
-  if (opts.failOnCaveats && (report.run.verdict === 'caveats' || report.run.verdict === 'fail' || report.run.verdict === 'inconclusive')) {
-    failures.push(`verdict is ${report.run.verdict}`);
-  }
-  return { ok: failures.length === 0, failures };
+import { evaluateBudgets, apiOrigin, parseBudgets, pollDeadline } from '../../action/gate.mjs';
+export { evaluateBudgets };
+
+function checkNumber(raw: string | undefined, field: string, lower: number, upper: number, integer = true) {
+  if (raw === undefined) return;
+  const n = Number(raw);
+  if (!raw.trim() || !Number.isFinite(n) || (integer && !Number.isSafeInteger(n)) || n < lower || n > upper)
+    throw Error(field + ' must be ' + (integer ? 'an integer ' : '') + 'between ' + lower + ' and ' + upper + '.');
+}
+
+export function preflightOptions(opts: TestOpts, hosted: boolean) {
+  if (!['launch','scale','crowd'].includes(opts.profile)) throw Error('Invalid profile');
+  if (opts.ipMode && !['auto','probe','ipv6','crowd','byop'].includes(opts.ipMode)) throw Error('Invalid IP mode');
+  if (opts.mode && !['release','report-only'].includes(opts.mode)) throw Error('Choose release or report-only');
+  const limits = planByName(hosted ? 'agency' : 'pro');
+  checkNumber(opts.visitors,'visitors',1,limits.maxVisitors);
+  checkNumber(opts.hold,'hold',5,limits.maxHoldSeconds);
+  checkNumber(opts.ramp,'ramp',0,limits.maxRampSeconds);
+  checkNumber(opts.mobileShare,'mobile share',0,1,false);
+  checkNumber(opts.abortErrorRate,'abort error rate',0.01,1,false);
+  checkNumber(opts.abortP95,'abort p95',500,120000);
+  parseBudgets(opts);
+  pollDeadline(undefined,opts.waitSeconds);
+  if (hosted && (opts.egressSources || opts.proxy?.length || opts.abortP95 || opts.abortErrorRate || opts.ipMode==='byop'))
+    throw Error('Local-only parameters cannot be used with a hosted test.');
+  if (!hosted && (opts.regions || opts.wait===false || opts.waitSeconds)) throw Error('Hosted-only options on a local run.');
+  if (opts.wait===false && (opts.budgetLcpMobile || opts.budgetP95Ttfb || opts.budgetErrorRate || opts.failOnCaveats))
+    throw Error('A detached test cannot apply budgets.');
+  if (opts.ipMode==='byop' && !opts.proxy?.length) throw Error('BYOP requires a proxy.');
+  if (opts.proxy?.length && opts.ipMode && opts.ipMode!=='byop') throw Error('Proxy conflicts with IP mode.');
+}
+
+function assertId(id:string) {
+  if (!/^[a-zA-Z0-9_-]{1,120}$/.test(id) || typeof id!=='string') throw Error('Invalid run identifier');
 }
 
 function printSummary(report: RunReport, outDir: string, local: boolean, reportUrl?: string): void {
@@ -85,7 +88,7 @@ function printSummary(report: RunReport, outDir: string, local: boolean, reportU
   console.log(`  Verdict: ${v}`);
   console.log(`  Sessions: ${s.sessions} browser · ${s.requests} requests · ${formatPercent(s.requestFailureRate)} failed`);
   if (s.ttfb) console.log(`  TTFB: p50 ${formatMs(s.ttfb.p50)} · p95 ${formatMs(s.ttfb.p95)} · p99 ${formatMs(s.ttfb.p99)}`);
-  if (s.lcpMobile) console.log(`  LCP: mobile p75 ${formatMs(s.lcpMobile.p75)} · desktop p75 ${formatMs(s.lcpDesktop?.p75)}`);
+  if (s.lcpMobile && s.lcpMobile.count>=2) console.log(`  LCP: mobile p75 ${formatMs(s.lcpMobile.p75)} · desktop p75 ${formatMs(s.lcpDesktop?.p75)}`);
   if (s.lcpMobile == null && s.lcpDesktop) console.log(`  LCP: desktop p75 ${formatMs(s.lcpDesktop.p75)}`);
   console.log(`  IPs: ${s.uniqueIps} unique (${s.verifiedIps} verified) · page weight ${formatBytes(s.bytesMedian)} median`);
   if (report.findings.length) {
@@ -123,11 +126,13 @@ async function confirmOwnership(opts: TestOpts): Promise<void> {
 async function runLocal(urlInput: string, opts: TestOpts): Promise<number> {
   await confirmOwnership(opts);
   const url = normalizeUrl(urlInput);
+  if (!['localhost','127.0.0.1','[::1]'].includes(new URL(url).hostname))
+    throw Error('Local execution is limited to loopback fixtures until isolation is verified.');
   const target = await validateTarget(url, { allowPrivateTargets: true });
   const profileName: ProfileName = opts.profile;
   let profile;
   try {
-    profile = resolveProfile(
+    const resolved = resolveProfile(
       profileName,
       {
         visitors: opts.visitors != null ? Number(opts.visitors) : PROFILE_DEFAULTS[profileName].visitors,
@@ -137,7 +142,9 @@ async function runLocal(urlInput: string, opts: TestOpts): Promise<number> {
         ipMode: opts.ipMode ?? (opts.proxy?.length ? 'byop' : profileName === 'crowd' ? 'crowd' : 'auto'),
       },
       planByName('pro'),
-    ).profile;
+    );
+    if (resolved.warnings.length) throw Error('Workload adjusted. Set explicit supported values and retry.');
+    profile = resolved.profile;
   } catch (err) {
     if (err instanceof ProfileError) throw new Error(err.message);
     throw err;
@@ -147,7 +154,15 @@ async function runLocal(urlInput: string, opts: TestOpts): Promise<number> {
   if (opts.abortErrorRate != null && Number.isFinite(Number(opts.abortErrorRate))) profile.abort.errorRate = Math.min(1, Math.max(0.01, Number(opts.abortErrorRate)));
   if (opts.abortP95 != null && Number.isFinite(Number(opts.abortP95))) profile.abort.p95TtfbMs = Math.max(500, Number(opts.abortP95));
 
-  // Local echo endpoint (dual-stack) so egress verification works offline.
+  const requested = {profile:profileName, visitors:Number(opts.visitors ?? PROFILE_DEFAULTS[profileName].visitors),
+    rampSeconds:Number(opts.ramp ?? PROFILE_DEFAULTS[profileName].rampSeconds),
+    holdSeconds:Number(opts.hold ?? PROFILE_DEFAULTS[profileName].holdSeconds), mobileShare:Number(opts.mobileShare ?? 0.3)};
+  const effective = {profile:profile.name,visitors:profile.visitors,rampSeconds:profile.rampSeconds,
+    holdSeconds:profile.holdSeconds,mobileShare:profile.mobileShare};
+  if (JSON.stringify(requested)!==JSON.stringify(effective)) throw Error('Workload would be reduced. Specify valid parameters.');
+  const workload = {requested,effective,limits:{visitors:500,holdSeconds:600,rampSeconds:120}};
+  if(!opts.json) errOut('Local workload '+JSON.stringify(workload)+'\n');
+  // Local echo endpoint for fixture IP verification.
   const echo = createServer((req, res) => {
     let ip = req.socket.remoteAddress ?? '';
     if (ip.startsWith('::ffff:')) ip = ip.slice(7);
@@ -156,11 +171,11 @@ async function runLocal(urlInput: string, opts: TestOpts): Promise<number> {
   });
   await new Promise<void>((resolveListen, reject) => {
     echo.once('error', reject);
-    echo.listen(0, () => resolveListen());
+    echo.listen(0, '127.0.0.1', () => resolveListen());
   });
   const addr = echo.address();
   const port = typeof addr === 'object' && addr ? addr.port : 0;
-  const echoUrl = `http://localhost:${port}/ip`;
+  const echoUrl = `http://127.0.0.1:${port}/ip`;
 
   const runId = newId('run');
   const slug = shareSlug();
@@ -211,8 +226,7 @@ async function runLocal(urlInput: string, opts: TestOpts): Promise<number> {
     echo.close();
   }
   if (!opts.json) errOut('\n');
-  raw.visitorsAssigned = profile.browserVisitors;
-  raw.protocolVisitorsAssigned = profile.protocolVisitors;
+
 
   const finishedAt = raw.finishedAt || Date.now();
   const report = buildReport({
@@ -252,7 +266,7 @@ async function runLocal(urlInput: string, opts: TestOpts): Promise<number> {
 
   const budgets = evaluateBudgets(report, opts);
   if (opts.json) {
-    process.stdout.write(JSON.stringify({ report, outDir, budgets }, null, 2) + '\n');
+    process.stdout.write(JSON.stringify({ report, outDir, budgets, workload }, null, 2) + '\n');
   } else {
     printSummary(report, outDir, true);
     if (budgets.failures.length) {
@@ -270,8 +284,10 @@ async function runLocal(urlInput: string, opts: TestOpts): Promise<number> {
 async function apiRequest<T>(apiUrl: string, apiKey: string, path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${apiUrl.replace(/\/$/, '')}${path}`, {
     ...init,
+    redirect:'error',
+    signal: init.signal ?? AbortSignal.timeout(30000),
     headers: {
-      ...(init.body ? { 'content-type': 'application/json' } : {}),
+      ...(init.body ? { 'content-type': 'application/json','Idempotency-Key':crypto.randomUUID() } : {}),
       authorization: `Bearer ${apiKey}`,
       ...(init.headers || {}),
     },
@@ -285,7 +301,7 @@ async function apiRequest<T>(apiUrl: string, apiKey: string, path: string, init:
   }
   if (!res.ok) {
     const err = data as { error?: string; message?: string } | null;
-    const e = new Error(err?.message || `API request failed (${res.status})`);
+    const e = new Error(`API request failed (${res.status})`);
     (e as Error & { code?: string; status?: number; details?: unknown }).code = err?.error;
     (e as Error & { code?: string; status?: number; details?: unknown }).status = res.status;
     (e as Error & { code?: string; status?: number; details?: unknown }).details = (data as { details?: unknown } | null)?.details;
@@ -295,7 +311,8 @@ async function apiRequest<T>(apiUrl: string, apiKey: string, path: string, init:
 }
 
 async function runHosted(urlInput: string, opts: TestOpts): Promise<number> {
-  const apiUrl = (opts.apiUrl || process.env.LOADPARTY_API_URL || 'http://localhost:4310').replace(/\/$/, '');
+  const apiUrl = apiOrigin(opts.apiUrl || process.env.LOADPARTY_API_URL || '');
+  if(opts.apiKey) errOut('Use LOADPARTY_API_KEY. Command arguments may appear in process listings.\n');
   const apiKey = opts.apiKey || process.env.LOADPARTY_API_KEY || '';
   if (!apiKey) throw new Error('Hosted mode needs an API key. Create one in the dashboard under API tokens, or run with --local.');
   let url: string;
@@ -327,21 +344,36 @@ async function runHosted(urlInput: string, opts: TestOpts): Promise<number> {
     }
     throw err;
   }
-  if (opts.noWait) {
-    if (opts.json) process.stdout.write(JSON.stringify({ run }, null, 2) + '\n');
+  assertId(run.id);
+  if (opts.wait === false) {
+    if (opts.json) process.stdout.write(JSON.stringify({run:{id:run.id},detached:true}, null, 2) + '\n');
     else console.log(`\n  Test queued: ${run.id}\n  Live: ${apiUrl}/app/runs/${run.id}`);
     return 0;
   }
   if (!opts.json) {
-    console.log(`\n  ${BRAND.name} test queued (${run.id}) — ${run.host}`);
+    console.log(`\n  ${BRAND.name} test queued (${run.id})`);
     console.log(`  Live: ${apiUrl}/app/runs/${run.id}`);
   }
   let lastStatus = '';
   let report: RunReport | null = null;
   let finalRun: TestRunPublic = run;
-  for (let attempt = 0; attempt < 600; attempt++) {
-    await sleep(1200);
-    const detail = await apiRequest<{ run: TestRunPublic; report?: RunReport; progressHistory?: { t: number; active: number; rps: number; p95TtfbMs: number | null; errorRate: number }[] }>(apiUrl, apiKey, `/api/runs/${run.id}`);
+  const deadline = pollDeadline(run.deadlineAt,opts.waitSeconds);
+  let consecutiveErrors = 0;
+  if (opts.json) errOut('Run ID ' + run.id + '\n');
+  while (Date.now() < deadline) {
+    await sleep(Math.min(1200, Math.max(1,deadline-Date.now())));
+    if(Date.now()>=deadline) break;
+    let detail: {run:TestRunPublic;report?:RunReport};
+    try {
+      detail = await apiRequest(apiUrl,apiKey,`/api/runs/${run.id}`,{
+        signal: AbortSignal.timeout(Math.max(1, Math.min(30000,deadline-Date.now())))
+      });
+      if(detail.run.id!==run.id) throw Error('Mismatched run');
+      consecutiveErrors=0;
+    } catch {
+      if (++consecutiveErrors>=5) break;
+      continue;
+    }
     finalRun = detail.run;
     const p = detail.run.progress;
     const line = p ? `active ${p.active} · ${p.rps.toFixed(1)} req/s · p95 ${formatMs(p.p95TtfbMs)} · errors ${formatPercent(p.errorRate)}` : detail.run.status;
@@ -355,6 +387,11 @@ async function runHosted(urlInput: string, opts: TestOpts): Promise<number> {
       break;
     }
   }
+  if (!['completed','aborted','failed'].includes(finalRun.status)) {
+    if(opts.json) process.stdout.write(JSON.stringify({run:{id:run.id},detached:true})+'\n');
+    errOut('Detached. The run may continue. Resume with loadparty report '+run.id+'\n');
+    return 2;
+  }
   if (!report && finalRun.reportUrl) {
     try {
       const r = await apiRequest<{ report: RunReport }>(apiUrl, apiKey, `/api/runs/${run.id}/report`);
@@ -364,9 +401,12 @@ async function runHosted(urlInput: string, opts: TestOpts): Promise<number> {
     }
   }
   if (finalRun.status === 'failed' || !report) {
-    console.error(`\n  Test failed: ${finalRun.error || 'no report was produced.'}`);
+    console.error('Test failed or no report was produced.');
     return 2;
   }
+  if(report.run.id!==run.id || report.run.status!==finalRun.status || (finalRun.verdict && finalRun.verdict!==report.run.verdict))
+    throw Error('Inconsistent report');
+  assertId(finalRun.slug);
   const shareUrl = `${apiUrl}/r/${finalRun.slug}`;
   const outDir = resolve(opts.out || `loadparty-report-${run.id}`);
   await mkdir(outDir, { recursive: true });
@@ -396,23 +436,29 @@ async function runHosted(urlInput: string, opts: TestOpts): Promise<number> {
 }
 
 async function runTestCommand(url: string, opts: TestOpts): Promise<void> {
-  const hosted = !opts.local && !!(opts.apiKey || process.env.LOADPARTY_API_KEY);
+  const hosted = !opts.local && !!(opts.apiKey || process.env.LOADPARTY_API_KEY || opts.apiUrl);
   try {
+    if (/[?#]/.test(url)) throw Error('Use an authorised URL without parameters or fragments.');
+    preflightOptions(opts,hosted);
     const code = hosted ? await runHosted(url, opts) : await runLocal(url, opts);
     process.exitCode = code;
   } catch (err) {
     const e = err as Error & { code?: string; details?: unknown };
     console.error(`\n  Error: ${e.message}`);
-    if (e.code === 'PLAN_REQUIRED' || e.code === 'QUOTA') console.error('  Tip: the open-source CLI can run locally with your own probes/IPs — no plan limits: loadparty test <url> --local --i-own-this-site');
+    if (e.code === 'PLAN_REQUIRED' || e.code === 'QUOTA') console.error('  Tip: the open-source CLI can run locally with your own probes/IPs — subject to local limits: loadparty test <url> --local --i-own-this-site');
     process.exitCode = 2;
   }
 }
 
 async function reportCommand(target: string, opts: { apiUrl?: string; apiKey?: string; out?: string; open?: boolean }): Promise<void> {
-  const apiUrl = (opts.apiUrl || process.env.LOADPARTY_API_URL || 'http://localhost:4310').replace(/\/$/, '');
+  const apiUrl = apiOrigin(opts.apiUrl || process.env.LOADPARTY_API_URL || '');
+  if(opts.apiKey) errOut('Use LOADPARTY_API_KEY. Command arguments may appear in process listings.\n');
   const apiKey = opts.apiKey || process.env.LOADPARTY_API_KEY || '';
-  if (!apiKey) throw new Error('Set LOADPARTY_API_KEY or pass --api-key to fetch a hosted report.');
+  assertId(target);
+  if (!apiKey) throw new Error('Set LOADPARTY_API_KEY to fetch a hosted report.');
   const detail = await apiRequest<{ run: TestRunPublic; report?: RunReport }>(apiUrl, apiKey, `/api/runs/${target}`);
+  if(detail.run?.id!==target || (detail.report && detail.report.run.id!==target)) throw Error('Mismatched report');
+  assertId(detail.run.slug);
   if (!detail.report) throw new Error(`Report for ${target} is not ready yet (status: ${detail.run.status}).`);
   const outDir = resolve(opts.out || `loadparty-report-${detail.run.id}`);
   await mkdir(outDir, { recursive: true });
@@ -444,12 +490,14 @@ export function buildCli(): Command {
     .option('--proxy <url>', 'Local BYOP: sticky proxy URL (repeatable)', (v, prev: string[]) => [...prev, v], [])
     .option('--regions <csv>', 'Hosted: regions to use (e.g. eu,us)')
     .option('--local', 'Force local mode (no hosted account)')
-    .option('--api-url <url>', 'Hosted control plane URL', process.env.LOADPARTY_API_URL || 'http://localhost:4310')
-    .option('--api-key <key>', 'Hosted API token (or LOADPARTY_API_KEY)')
+    .option('--api-url <url>', 'Hosted control plane origin, also set by LOADPARTY_API_URL')
+    .option('--api-key <key>', 'Deprecated. Supply through LOADPARTY_API_KEY instead.')
     .option('--out <dir>', 'Output directory for report.json / report.html')
     .option('--json', 'Print JSON report to stdout (progress goes to stderr)')
     .option('--open', 'Open the report in your browser')
     .option('--i-own-this-site', 'Confirm you own or are authorized to test the target (required for local mode)')
+    .option('--mode <mode>', 'release requires PASS. report-only accepts completed diagnostic reports.', 'release')
+    .option('--wait-seconds <seconds>', 'Hosted deadline override. Detaches without cancelling on timeout.')
     .option('--no-wait', 'Hosted: queue the test and exit immediately')
     .option('--abort-error-rate <fraction>', 'Local: override auto-abort error-rate threshold (e.g. 0.5)')
     .option('--abort-p95 <ms>', 'Local: override auto-abort p95 TTFB threshold in ms')
@@ -464,7 +512,7 @@ export function buildCli(): Command {
   program
     .command('report <runId>')
     .description('Download a hosted report as JSON + HTML')
-    .option('--api-url <url>', 'Control plane URL', process.env.LOADPARTY_API_URL || 'http://localhost:4310')
+    .option('--api-url <url>', 'Control plane URL or LOADPARTY_API_URL')
     .option('--api-key <key>', 'API token (or LOADPARTY_API_KEY)')
     .option('--out <dir>', 'Output directory')
     .option('--open', 'Open the HTML report')
@@ -502,7 +550,7 @@ export function buildCli(): Command {
 
   program
     .command('serve')
-    .description('Start the LoadParty control plane + embedded probe')
+    .description('Start the LoadParty control plane')
     .action(async () => {
       const { startServer } = await import('../server/index.js');
       const running = await startServer();

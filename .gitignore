@@ -34,3 +34,8 @@ Thumbs.db
 .idea/
 .vscode/
 "* [0-9].*"
+**/.credentials*
+*.db
+*.db-wal
+*.db-shm
+*.tgz

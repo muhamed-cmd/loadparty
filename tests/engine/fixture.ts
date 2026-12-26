@@ -1,6 +1,5 @@
 /**
- * Local dual-stack HTTP fixture for engine tests. Listens on `::` (dual-stack
- * on macOS/Linux) and serves a small HTML page with subresources plus an
+ * Local dual-stack HTTP fixture for engine tests. Binds two loopback addresses on one port and serves a small HTML page with subresources plus an
  * `/api/ip` echo that reports the source IP (with IPv4-mapped `::ffff:` normalized).
  */
 import http from 'node:http';
@@ -25,7 +24,7 @@ const IMG = Buffer.from(
 
 export function startFixture(): Promise<Fixture> {
   const seen: Fixture['seen'] = [];
-  const server = http.createServer((req, res) => {
+  const handler: http.RequestListener = (req, res) => {
     let ip = req.socket.remoteAddress ?? '';
     if (ip.startsWith('::ffff:')) ip = ip.slice('::ffff:'.length);
     seen.push({ path: req.url ?? '/', source: ip, headers: { ...req.headers } });
@@ -62,21 +61,24 @@ export function startFixture(): Promise<Fixture> {
         '<img src="/img.png" width="100" height="100" alt="hero">' +
         '<script src="/app.js"></script></body></html>',
     );
-  });
-
+  };
+  const server = http.createServer(handler);
+  const ipv6 = http.createServer(handler);
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '::', () => {
-      const addr = server.address() as AddressInfo;
-      const port = addr.port;
-      resolve({
+    server.listen(0, '127.0.0.1', () => {
+      const port = (server.address() as AddressInfo).port;
+      ipv6.once('error', (err) => server.close(() => reject(err)));
+      ipv6.listen(port, '::1', () => resolve({
         url: `http://localhost:${port}/`,
         ipv4Url: `http://127.0.0.1:${port}/`,
         echoUrl: `http://localhost:${port}/api/ip`,
         port,
         seen,
-        close: () => new Promise<void>((r) => server.close(() => r())),
-      });
+        close: async () => {
+          await Promise.all([server, ipv6].map(s => new Promise<void>(r => s.close(() => r()))));
+        },
+      }));
     });
   });
 }

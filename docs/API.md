@@ -1,85 +1,44 @@
-# LoadParty API contract (v1)
+# LoadParty 0.2 API contract
 
-Base URL: same origin, `/api`. JSON in/out. Errors: `{ "error": "code", "message": "human readable", "details"?: any }` with 4xx/5xx.
+Use the instance origin. JSON errors have a stable code, message and request identifier. Ordinary JSON input is limited to 32 KiB. Progress and result payloads have separate limits of 3,200,000 and 8,388,608 bytes. Supply application/json. Mutating browser requests must use the configured origin. Never store a secret in a URL.
 
-Auth: session cookie `lp_session` (HttpOnly, SameSite=Lax) for the web app; API tokens via `Authorization: Bearer lp_...` for CLI/CI. Probe calls use headers `x-probe-id` + `x-probe-secret`. Requests without auth get 401. Demo runs are public.
+## Access and capability discovery
 
-## Public / meta
+| Request | Behaviour |
+|---|---|
+| GET /api/health | Process liveness. Keep this route and worker heartbeats reachable while busy. |
+| GET /readyz | Idle execution readiness. A 503 can indicate all workers are already reserved. Never restart a busy controller based on this endpoint alone. |
+| GET /api/meta | Available regions, capacity, launch settings and auth capabilities |
+| GET /api/auth/me | Authenticated account and calendar-month usage, or a null account |
+| GET /api/auth/github | Starts OAuth. The callback checks state and a verified email. Provider subject is unique. |
+| POST /api/auth/dev | Local sign-in or protected private owner sign-in only |
+| POST /api/auth/logout | Invalidates the current database session and expires the cookie |
+| GET /api/ip | Socket IP unless the peer is explicitly trusted under the configured proxy mode |
+| GET, POST /api/tokens | Browser session only. Creation takes name and scope. Use read or run. The secret appears once and expires in 30 days. |
+| DELETE /api/tokens/{id} | Revoke the account's own token from a browser session |
 
-| Method | Path | Body / query | Response |
-|---|---|---|---|
-| GET | `/api/health` | — | `{ ok: true, version, time }` |
-| GET | `/api/meta` | — | `MetaResponse` — brand, available regions, plans, defaults, auth flags, demo config |
-| GET | `/api/auth/me` | — | `MeResponse` — `{ user, usage?, auth, brand }` (200 even when logged out) |
-| POST | `/api/auth/dev` | `{ email, name? }` | `MeResponse` + sets cookie. Only when dev auth enabled; 404 otherwise |
-| GET | `/api/auth/github` | — | 302 to GitHub (only when configured) |
-| GET | `/api/auth/github/callback` | `?code&state` | 302 to `/app` + sets cookie |
-| POST | `/api/auth/logout` | — | `{ ok: true }`, clears cookie |
-| GET | `/api/ip` | — | `{ ip, family }` — echo endpoint used by probes; honours `cf-connecting-ip` / `x-forwarded-for` / socket |
-| PATCH | `/api/me/plan` | `{ plan: 'free'\|'pro'\|'agency' }` | `MeResponse`; only when dev auth enabled (testing/demo convenience) |
+API clients send a bearer token in the Authorization header. The run scope adds creation and cancellation to read access. Token and account administration stay with the signed-in user. Rotate legacy tokens and sign in again after migration. Keep the controller behind a trusted ingress. Configure TRUSTED_PROXY_IPS with comma-separated peer IPs and choose an explicit TRUST_PROXY_MODE. Strip untrusted forwarding headers at the edge.
 
-## Demo (no auth)
+## Ownership and running a test
 
-| Method | Path | Body | Response |
-|---|---|---|---|
-| POST | `/api/demo` | optional `{ visitors?, holdSeconds?, rampSeconds? }` (clamped) | `CreateTestResponse`; rate-limited per IP; target is the built-in demo site |
+1. POST /api/domains with a clean URL, including its scheme and port. List registrations with GET /api/domains. Only one origin per account and hostname can be registered at once.
+2. Follow the returned DNS, meta or well-known-file instructions. POST /api/domains/{id}/verify. Delete using DELETE /api/domains/{id}. Preview domains require ownership. A loopback-only development fixture can explicitly opt out.
+3. Review the resolved workload. Supply a new Idempotency-Key of 16–96 letters, digits, underscores or hyphens on POST /api/quick-test and POST /api/tests. Reuse the same key and payload on retry. Production rejects missing keys. Keep the key until the result is known.
+4. POST /api/quick-test accepts url and optional preset eu50. POST /api/tests accepts url, profile, visitors, rampSeconds, holdSeconds, regions, mobileShare, ipMode and label. Remove query strings, credentials and fragments. Runs start private. Every region must have suitable idle workers. No customer call can provision VMs.
+5. GET /api/intents/{key} resolves an uncertain submission. DELETE on the same path persists cancellation even before creation. Continue polling the returned run until its terminal state.
+6. GET /api/runs accepts limit 1–100 plus a cursor, returning runs, hasMore, nextCursor and previousCursor. An offset is supported for older clients. GET /api/runs/{id} returns owner details. GET /api/runs/{id}/report returns the final JSON. POST /api/runs/{id}/abort requests cancellation. DELETE /api/runs/{id} requires stopped work.
+7. PATCH /api/runs/{id} with visibility public or private rotates the slug. Only a completed non-demo report can publish a summary. Private instances disallow publication. GET /r/{slug} serves the full report to its owner. A public visitor receives only verdict and session count for 24 hours. Old slugs cease working. A downloaded copy cannot be recalled.
 
-## Domains
+POST /api/demo is limited to the built-in synthetic site. Its results are public on a public instance. Private installations require the owner even for the demo. Avoid personal information in labels and target paths. The owner report may contain screenshots and diagnostic text.
 
-| Method | Path | Body | Response |
-|---|---|---|---|
-| GET | `/api/domains` | — | `{ domains: DomainPublic[] }` |
-| POST | `/api/domains` | `{ url }` or `{ hostname }` | `{ domain: DomainPublic }` (idempotent per hostname) |
-| POST | `/api/domains/:id/verify` | — | `{ domain: DomainPublic }` — checks DNS TXT / meta tag / well-known file |
-| DELETE | `/api/domains/:id` | — | `{ ok: true }` |
+## Worker protocol
 
-Verification methods (any one):
-- DNS TXT `_loadparty.<hostname>` containing `loadparty-verification=<token>` or the raw token.
-- HTML `<meta name="loadparty-site-verification" content="<token>">` on the origin root.
-- File `https://<origin>/.well-known/loadparty.txt` containing `<token>`.
+Production requires matching versions, an isolated worker, successful Chromium sandbox launch and explicit operator attestation. POST /api/probes/register uses a protected join token and returns a fresh worker ID and secret. Keep them out of source, logs and process arguments. Heartbeat and claim use POST under /api/probes. Send progress, abort-check, complete or fail under /api/probes/jobs/{jobId}. Use x-probe-id and x-probe-secret on each worker call. Schema version 2 binds completion to job, region, probe, target and assignments. A retry of the same accepted completion is idempotent. A rejected or expired lease ends authority to work.
 
-Preview hosts (`*.vercel.app`, `*.netlify.app`, `*.lovable.app`, `*.bolt.host`, `*.pages.dev`, etc.) may run a **sandbox** test unverified: max 5 visitors, 1 region, 30 s, private report. Verified custom domains unlock normal tests.
+## Storage and charges
 
-## API tokens
+Test allowances use UTC months. A queued reservation released before dispatch restores allowance. Dispatch consumes the allowance even if a test later aborts or fails. Deleting reports does not reset usage. The private owner and demo are exempt. No production charge path is enabled.
 
-| Method | Path | Body | Response |
-|---|---|---|---|
-| GET | `/api/tokens` | — | `{ tokens: [{ id, name, prefix, createdAt, lastUsedAt? }] }` |
-| POST | `/api/tokens` | `{ name }` | `{ token: "lp_…", tokenInfo: { id, name, prefix, createdAt } }` — plaintext shown once |
-| DELETE | `/api/tokens/:id` | — | `{ ok: true }` |
+The watchdog expires non-demo shares after 24 hours, clears raw and live payloads after a day, removes demo runs after a day and failed runs after seven days. Other reports expire after 30 days for free accounts or 365 days for paid tiers, using the account plan at cleanup. Usage remains for 400 days or as long as a corresponding run exists. Controller cleanup does not delete separately retained backups. Configure backup expiry, deletion reconciliation and a tested recovery process before any customer use.
 
-## Runs
-
-| Method | Path | Body / query | Response |
-|---|---|---|---|
-| POST | `/api/tests` | `CreateTestInput` (`{ url, profile: 'launch'\|'scale'\|'crowd', visitors?, holdSeconds?, rampSeconds?, regions?, ipMode?, mobileShare?, visibility?, label? }`) | `CreateTestResponse` — `{ run: TestRunPublic }`; 400 for validation / unverified domain / limits; 409 if domain already running; 503 if no probes |
-| GET | `/api/runs` | `?limit=50` | `{ runs: TestRunPublic[] }` (own runs; API token scoped to user) |
-| GET | `/api/runs/:id` | — | `RunDetailResponse` = `{ run, report?, reportHtml?, progressHistory?, jobs? }`; public for demo runs; owner or API token otherwise; report included when complete |
-| GET | `/api/runs/:id/report` | — | `{ report: RunReport }`; owner/API token; demo public |
-| POST | `/api/runs/:id/abort` | — | `{ run: TestRunPublic }`; owner; sets abort request |
-| PATCH | `/api/runs/:id` | `{ visibility: 'private'\|'public' }` | `{ run: TestRunPublic }`; owner |
-| DELETE | `/api/runs/:id` | — | `{ ok: true }`; owner |
-
-Report HTML: `GET /r/:slug` (server-rendered). Public if `run.visibility === 'public'` or `isDemo`; private runs require the owner's session cookie, otherwise a friendly 404/403 page. Share URL: `${origin}/r/${slug}`.
-
-Provenance: `run.sandbox`, `run.isDemo`; `run.reportUrl` = `/r/${slug}` when available.
-
-## Probe protocol (remote probes; embedded probe uses the same API)
-
-Join token: `PROBE_JOIN_TOKEN` env (header `x-probe-join-token` or `{ joinToken }` body).
-
-| Method | Path | Auth | Body | Response |
-|---|---|---|---|---|
-| POST | `/api/probes/register` | join token | `CreateProbeInput` `{ name, region, ipv4?, ipv6Prefix?, egressSources?, maxBrowsers?, version? }` | `RegisterProbeResponse` `{ probeId, secret, heartbeatSeconds }` |
-| POST | `/api/probes/heartbeat` | probe id+secret | `{ load?, currentJobId? }` | `{ ok: true, abortAll?: boolean }` |
-| POST | `/api/probes/claim` | probe id+secret | — | `ClaimJobResponse` `{ job: JobSpec \| null }` (long-poll optional `?wait=20`) |
-| POST | `/api/probes/jobs/:jobId/progress` | probe | `JobProgressPayload` | `{ ok: true, abort?: boolean }` |
-| POST | `/api/probes/jobs/:jobId/abort-check` | probe | — | `{ abort: boolean, reason?: string }` |
-| POST | `/api/probes/jobs/:jobId/complete` | probe | `{ result: RawRunData, status: 'completed'\|'aborted' }` | `{ ok: true }` |
-| POST | `/api/probes/jobs/:jobId/fail` | probe | `{ error: string }` | `{ ok: true }` |
-
-Probe headers: `x-probe-id`, `x-probe-secret`. Scheduler assigns one job per selected probe. When all jobs finish (or fail/abort), the control plane aggregates `RawRunData[]` into a `RunReport`, marks the run completed/failed/aborted, and serves it at `/r/:slug`.
-
-## Web routes (served by the app)
-
-- `/` landing; `/login`; `/app` dashboard (new test, runs, domains, tokens); `/app/runs/:id` live run; `/pricing`; `/sample` (standalone sample report); `/r/:slug` report; `/demo-site/*` built-in demo target. Unknown non-API routes fall back to the SPA.
+See [the test payment procedure](BILLING.md), [operations](OPERATIONS.md) and [measurement policy](METHODOLOGY.md).

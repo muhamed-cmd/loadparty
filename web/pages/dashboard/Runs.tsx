@@ -1,3 +1,5 @@
+import { useRouter } from '../../lib/router';
+import { copyToClipboard } from '../../lib/clipboard';
 import { useCallback, useEffect, useState } from 'react';
 import type { TestRunPublic } from '@core/types';
 import { ArrowRight, Eye, EyeOff, Trash, Users } from '../../components/Icons';
@@ -8,7 +10,13 @@ import { formatDate, profileLabel, relativeTime, truncate } from '../../lib/form
 
 const ACTIVE: string[] = ['queued', 'running', 'aggregating'];
 
-export default function Runs({ refreshAuth }: { refreshAuth?: () => Promise<void> } = {}) {
+export default function Runs({ refreshAuth, canPublish }: { refreshAuth?: () => Promise<void>; canPublish: boolean }) {
+  const { path } = useRouter();
+  const offset = Number(new URLSearchParams(path.split('?')[1] ?? '').get('offset')) || 0;
+  const cursor=new URLSearchParams(path.split('?')[1]??'').get('cursor')||'';
+  const [links,setLinks]=useState<{next?:string;previous?:string}>({});
+  const [filter, setFilter] = useState('');
+  const [publishing, setPublishing] = useState<TestRunPublic | null>(null);
   const { toast } = useToast();
   const [runs, setRuns] = useState<TestRunPublic[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -17,14 +25,16 @@ export default function Runs({ refreshAuth }: { refreshAuth?: () => Promise<void
 
   const load = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await api.runs(50, signal);
+      const res = await api.runs(50, signal, offset, cursor);
+      if (signal?.aborted) return;
+      setLinks({next:res.nextCursor,previous:res.previousCursor});
       setRuns(res.runs);
       setError(null);
     } catch (err) {
       if (err instanceof ApiError && err.code === 'aborted') return;
       setError(err instanceof Error ? err.message : 'Failed to load runs');
     }
-  }, []);
+  }, [offset,cursor]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -35,7 +45,7 @@ export default function Runs({ refreshAuth }: { refreshAuth?: () => Promise<void
   const hasActive = runs?.some((r) => ACTIVE.includes(r.status)) ?? false;
 
   useEffect(() => {
-    if (!hasActive) return;
+    if (!hasActive || error) return;
     let cancelled = false;
     let timer: number | null = null;
     const ctrl = new AbortController();
@@ -51,15 +61,16 @@ export default function Runs({ refreshAuth }: { refreshAuth?: () => Promise<void
       ctrl.abort();
       if (timer != null) window.clearTimeout(timer);
     };
-  }, [hasActive, load]);
+  }, [hasActive, load, error]);
 
   async function toggleVisibility(run: TestRunPublic) {
     setToggling(run.id);
     try {
       const next = run.visibility === 'public' ? 'private' : 'public';
       await api.patchRun(run.id, next);
+      setPublishing(null);
       await load();
-      toast(next === 'public' ? 'Report is now public' : 'Report is now private', 'success');
+      toast(next === 'public' ? 'Summary link active for up to 24 hours' : 'Report is now private', 'success');
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Failed to update visibility', 'error');
     } finally {
@@ -113,13 +124,16 @@ export default function Runs({ refreshAuth }: { refreshAuth?: () => Promise<void
               </Button>
             }
           >
-            Paste your URL and 40 real visitors will tell you if it survives launch day.
+            Review a test first. Its report will appear here.
           </EmptyState>
         ) : (
           <div className="run-list">
-            {runs.map((run) => {
+            <label>Filter this page by host or label
+              <input type="search" className="input" value={filter} onChange={(e) => setFilter(e.target.value)}/>
+            </label>
+            {runs.filter((r) => [r.host, r.label].join(' ').toLowerCase().includes(filter.trim().toLowerCase())).map((run) => {
               const active = ACTIVE.includes(run.status);
-              const canToggleVisibility = !run.sandbox && !run.isDemo;
+              const canToggleVisibility = canPublish && !!run.reportUrl && !active && !run.sandbox && !run.isDemo;
               const statusReason = run.status === 'failed' ? run.error : run.status === 'aborted' ? run.abortReason : undefined;
               return (
                 <article key={run.id} className="run-card">
@@ -170,16 +184,22 @@ export default function Runs({ refreshAuth }: { refreshAuth?: () => Promise<void
                         size="sm"
                         loading={toggling === run.id}
                         icon={run.visibility === 'public' ? <EyeOff size={14} /> : <Eye size={14} />}
-                        onClick={() => void toggleVisibility(run)}
+                        onClick={() => run.visibility === 'public' ? void toggleVisibility(run) : setPublishing(run)}
                         title={run.visibility === 'public' ? 'Make private' : 'Make public'}
                       >
-                        {run.visibility === 'public' ? 'Private' : 'Public'}
+                        {run.visibility === 'public' ? 'Revoke link' : 'Share summary'}
                       </Button>
                     ) : null}
+                    {canToggleVisibility && run.visibility === 'public' && run.reportUrl &&
+                      <Button size="sm" onClick={async () => {
+                        const ok = await copyToClipboard(new URL(run.reportUrl!, window.location.origin).href);
+                        toast(ok ? 'Summary link copied' : 'Unable to copy the link', ok ? 'success' : 'error');
+                      }}>Copy link</Button>}
                     <Button
                       variant="ghost"
+                      disabled={active}
                       size="sm"
-                      className="btn-danger-ghost"
+                      className="btn-danger-ghost" 
                       icon={<Trash size={14} />}
                       onClick={() => setDeleting(run)}
                       aria-label={`Delete run ${run.label || run.host}`}
@@ -190,8 +210,17 @@ export default function Runs({ refreshAuth }: { refreshAuth?: () => Promise<void
             })}
           </div>
         )}
+        <nav className="hero-ctas" aria-label="Run history pages">
+          {(links.previous || cursor || offset>0) && <Button to={links.previous?'/app?tab=runs&offset='+Math.max(0,offset-50)+'&cursor='+links.previous:'/app?tab=runs'}>Newer</Button>}
+          <span>Page {Math.floor(offset / 50) + 1}</span>
+          {links.next && <Button to={'/app?tab=runs&offset='+(offset+50)+'&cursor='+links.next}>Older</Button>}
+        </nav>
       </Card>
-
+      <Modal open={!!publishing} title="Share a summary?" onClose={() => setPublishing(null)}
+        footer={<><Button onClick={() => setPublishing(null)}>Cancel</Button>
+          <Button variant="primary" loading={!!toggling} onClick={() => publishing && void toggleVisibility(publishing)}>Publish for 24 hours</Button></>}>
+        Anyone with the link can see the summary for {publishing?.host}. Revoke the link from Runs at any time.
+      </Modal>
       <Modal
         open={!!deleting}
         title="Delete this run?"

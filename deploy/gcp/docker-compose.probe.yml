@@ -1,38 +1,26 @@
-# LoadParty — on-demand EU probe VM (europe-west3) for the one-click "50 EU visitors" preset.
+# LoadParty 0.2.0 — Isolated EU worker probe (Compute Engine, europe-west3).
 #
-# Started by deploy/gcp/probe-startup.sh on every boot. The control plane (loadparty-soak-vm)
-# starts this VM when someone clicks the button and stops it again after it has been idle.
-#
-#   docker compose -f deploy/gcp/docker-compose.probe.yml --env-file deploy/gcp/.env.probe up -d --no-build
+# Connects over HTTPS to the controller with LOADPARTY_ISOLATION_ATTESTED=1 and an encrypted
+# persistent outbox (/var/lib/loadparty-outbox, 0700, UID 1000). Sized with 4 GB /dev/shm and
+# 8192 pids_limit for 50+ concurrent real Chrome sessions.
 name: loadparty-probe
 
 services:
   probe:
     image: loadparty/loadparty:local
     pull_policy: never
-    command:
-      - node
-      - dist/probe.js
-      - --server
-      - ${LP_SERVER:?LP_SERVER is required}
-      - --token
-      - ${LP_TOKEN:?LP_TOKEN is required}
-      - --region
-      - ${LP_REGION:-eu}
-      - --name
-      - ${LP_NAME:-gce-eu-probe}
-      - --max-browsers
-      - ${LP_MAX_BROWSERS:-60}
-      - --verbose
+    env_file:
+      - path: .env.probe
+        required: true
+    command: ["node", "dist/probe.js", "--verbose"]
     environment:
       NODE_ENV: production
       PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
-      # Public IP echo so reports show the VM's real public egress IP (the control plane only
-      # sees its private VPC address). Empty = use the control plane's /api/ip.
-      PROBE_ECHO_URL: ${LP_ECHO_URL:-}
-      PROBE_IPV4: ${LP_IPV4:-}
-    # Host networking: no bridge MTU mismatch (GCE VPC = 1460) and the VM's own egress IP.
+      LOADPARTY_ISOLATION_ATTESTED: "1"
+      PROBE_OUTBOX_DIR: /var/lib/loadparty-outbox
     network_mode: host
+    volumes:
+      - /var/lib/loadparty-outbox:/var/lib/loadparty-outbox
     init: true
     shm_size: "4gb"
     pids_limit: 8192
@@ -41,8 +29,7 @@ services:
         soft: 65535
         hard: 65535
     stop_grace_period: 30s
-    # Never auto-start a stale container on VM boot before probe-startup.sh finishes syncing;
-    # otherwise the old container can claim a job and get killed mid-run by --force-recreate.
+    # Started explicitly by probe-startup.sh after syncing; prevents stale container boot race.
     restart: "no"
     healthcheck:
       disable: true

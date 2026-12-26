@@ -1,208 +1,95 @@
 #!/usr/bin/env node
-/**
- * LoadParty GitHub Action.
- * Triggers a hosted (or self-hosted) LoadParty test, waits for the report,
- * writes a job summary, sets outputs and enforces budgets.
- *
- * It never generates load from GitHub-hosted runners. The probes do the work.
- */
 import { appendFileSync } from 'node:fs';
+import { apiOrigin, evaluateBudgets, parseBudgets, pollDeadline } from './gate.mjs';
 
-const input = (name, fallback = '') => (process.env[`INPUT_${name.toUpperCase()}`] ?? fallback).trim();
-const apiUrl = input('api_url', 'http://localhost:4310').replace(/\/$/, '');
+const input = (k,fallback='') => process.env['INPUT_'+k.toUpperCase()]?.trim() || fallback;
+const sleep = n => new Promise(resolve => setTimeout(resolve, n));
+function output(k,v) {
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT,k+'='+String(v ?? '').replace(/[\r\n]/g,' ')+'\n');
+}
+function fail(message) { console.error('::error::'+message); process.exitCode = 1; }
+const code = v => typeof v === 'string' && /^[a-zA-Z0-9_-]{1,120}$/.test(v);
+const metric = n => Number.isFinite(n) ? n : '';
 const apiKey = input('api_key');
-const url = input('url');
-const profile = input('profile', 'launch') || 'launch';
-const visitors = input('visitors');
-const holdSeconds = input('hold_seconds');
-const rampSeconds = input('ramp_seconds');
-const regions = input('regions');
-const visibility = input('visibility', 'private') || 'private';
-const waitSeconds = Number(input('wait_seconds', '360')) || 360;
-const budgetP95 = input('budget_p95_ttfb');
-const budgetLcp = input('budget_lcp_mobile');
-const budgetErr = input('budget_error_rate');
-const failOnCaveats = /^(1|true|yes)$/i.test(input('fail_on_caveats', 'false'));
-
-function setOutput(name, value) {
-  const safe = String(value ?? '').replace(/[\r\n]+/g, ' ');
-  const file = process.env.GITHUB_OUTPUT;
-  if (file) {
-    appendFileSync(file, `${name}=${safe}\n`);
-  } else {
-    process.stdout.write(`::set-output name=${name}::${safe}\n`);
-  }
-}
-
-function summary(md) {
-  const file = process.env.GITHUB_STEP_SUMMARY;
-  if (file) appendFileSync(file, md);
-  process.stdout.write(md);
-}
-
-function fail(message) {
-  console.error(`::error::${String(message).replace(/[\r\n]+/g, ' ')}`);
-  process.exitCode = 1;
-}
-
-function parsePositiveNumber(raw, label) {
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) throw new Error(`Invalid ${label}: "${raw}" (expected a non-negative number)`);
-  return n;
-}
-
-async function request(path, init = {}) {
-  const res = await fetch(`${apiUrl}${path}`, {
-    ...init,
-    headers: {
-      ...(init.body ? { 'content-type': 'application/json' } : {}),
-      authorization: `Bearer ${apiKey}`,
-      ...(init.headers || {}),
-    },
-    signal: AbortSignal.timeout(30_000),
-  });
-  const text = await res.text();
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = text;
-  }
-  if (!res.ok) {
-    const e = new Error(data?.message || `HTTP ${res.status}`);
-    e.code = data?.error;
-    e.status = res.status;
-    throw e;
-  }
-  return data;
-}
-
-function ms(v) {
-  return v == null ? '—' : v >= 1000 ? `${(v / 1000).toFixed(2)}s` : `${Math.round(v)}ms`;
-}
-function pct(v) {
-  return v == null ? '—' : `${(v * 100).toFixed(1)}%`;
-}
-
+const wait = input('wait_seconds');
 async function main() {
-  if (!apiKey) {
-    return fail('Missing api_key. Create an API token in the LoadParty dashboard and store it as a repository secret.');
+  const api = apiOrigin(input('api_url'));
+  const opts = {
+    mode: input('mode','release'),
+    budgetP95Ttfb: input('budget_p95_ttfb'),
+    budgetLcpMobile: input('budget_lcp_mobile'),
+    budgetErrorRate: input('budget_error_rate'),
+    failOnCaveats: /^(1|true|yes)$/i.test(input('fail_on_caveats','false')),
+  };
+  if (!apiKey || !['release','report-only'].includes(opts.mode)) return fail('Set api_key and select a valid gate mode.');
+  parseBudgets(opts);
+  pollDeadline(undefined,wait);
+  const target = new URL(input('url'));
+  if (!['http:','https:'].includes(target.protocol) || target.username || target.password || target.search || target.hash)
+    return fail('Use a clean authorised URL without parameters or credentials.');
+  const body = {url:target.href,profile:input('profile','launch'),visibility:input('visibility','private')};
+  if(body.visibility !== 'private') return fail('Action runs are private. Publication requires independent review.');
+  for(const [name,field,min] of [['visitors','visitors',1],['hold_seconds','holdSeconds',5],['ramp_seconds','rampSeconds',0]]) {
+    if (!input(name)) continue;
+    const n = Number(input(name));
+    if(!Number.isSafeInteger(n) || n<min) return fail('Invalid '+name);
+    body[field]=n;
   }
-  if (!url) return fail('Missing url input.');
-
-  let parsedBudgetP95 = null;
-  let parsedBudgetLcp = null;
-  let parsedBudgetErr = null;
-  try {
-    if (budgetP95) parsedBudgetP95 = parsePositiveNumber(budgetP95, 'budget_p95_ttfb');
-    if (budgetLcp) parsedBudgetLcp = parsePositiveNumber(budgetLcp, 'budget_lcp_mobile');
-    if (budgetErr) parsedBudgetErr = parsePositiveNumber(budgetErr, 'budget_error_rate');
-  } catch (err) {
-    return fail(err.message);
+  if(input('regions')) body.regions=input('regions').split(',').map(r=>r.trim()).filter(Boolean);
+  async function request(path,data,timeout=30000) {
+    const res=await fetch(api+path,{
+      method:data?'POST':'GET',headers:{authorization:'Bearer '+apiKey,'content-type':'application/json',...(data?{'Idempotency-Key':crypto.randomUUID()}:{})},
+      redirect:'error', body:data?JSON.stringify(data):undefined,signal:AbortSignal.timeout(timeout),
+    });
+    if(!res.ok) throw Error('Request failed');
+    return res.json();
   }
-
-  let run;
-  try {
-    const body = { url, profile, visibility };
-    if (visitors) body.visitors = parsePositiveNumber(visitors, 'visitors');
-    if (holdSeconds) body.holdSeconds = parsePositiveNumber(holdSeconds, 'hold_seconds');
-    if (rampSeconds) body.rampSeconds = parsePositiveNumber(rampSeconds, 'ramp_seconds');
-    if (regions) body.regions = regions.split(',').map((r) => r.trim()).filter(Boolean);
-    const created = await request('/api/tests', { method: 'POST', body: JSON.stringify(body) });
-    run = created.run;
-  } catch (err) {
-    if (err.code === 'DOMAIN_UNVERIFIED') {
-      return fail(`Domain is not verified: ${err.message} Add and verify it in LoadParty (${apiUrl}/app), then re-run.`);
-    }
-    if (err.code === 'QUOTA' || err.code === 'PLAN_REQUIRED') {
-      return fail(`${err.message} (${apiUrl}/pricing)`);
-    }
-    return fail(`Could not start test: ${err.message}`);
-  }
-  console.log(`LoadParty run ${run.id} queued for ${run.url} (${profile}). Live: ${apiUrl}/app/runs/${run.id}`);
-  const deadline = Date.now() + waitSeconds * 1000;
-  let detail;
-  let consecutivePollErrors = 0;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 1500));
+  const {run:queued}=await request('/api/tests',body);
+  if(!code(queued?.id)) return fail('No valid run ID. Check the dashboard before retrying.');
+  output('run_id',queued.id);
+  console.log('LoadParty run '+queued.id+' queued. If detached, fetch with loadparty report '+queued.id+'.');
+  const deadline=pollDeadline(queued.deadlineAt,wait);
+  let attempts=0, detail;
+  while(Date.now()<deadline) {
+    await sleep(Math.min(1500,Math.max(1,deadline-Date.now())));
+    if(Date.now()>=deadline) break;
     try {
-      detail = await request(`/api/runs/${run.id}`);
-      consecutivePollErrors = 0;
-      if (['completed', 'aborted', 'failed'].includes(detail.run.status)) break;
-    } catch (err) {
-      consecutivePollErrors++;
-      if (consecutivePollErrors >= 5) {
-        return fail(`Polling failed repeatedly for run ${run.id}: ${err.message}`);
-      }
-    }
+      detail=await request('/api/runs/'+queued.id,undefined,Math.max(1,Math.min(30000,deadline-Date.now())));
+      if(detail?.run?.id!==queued.id) throw Error('Inconsistent identity');
+      attempts=0;
+      if(['completed','failed','aborted'].includes(detail.run.status)) break;
+    } catch { detail=undefined; if (++attempts>=5) break; }
   }
-  if (!detail || !['completed', 'aborted', 'failed'].includes(detail.run.status)) {
-    return fail(`Timed out waiting for run ${run.id} after ${waitSeconds}s.`);
-  }
-  const report = detail.report;
-  if (detail.run.status === 'failed' || !report) {
-    return fail(`Test failed: ${detail.run.error || 'no report produced'}`);
-  }
-  const s = report.summary;
-  const reportUrl = `${apiUrl}/r/${detail.run.slug}`;
-  const verdict = detail.run.verdict || report.run.verdict;
-  setOutput('run_id', detail.run.id);
-  setOutput('report_url', reportUrl);
-  setOutput('verdict', verdict);
-  setOutput('p95_ttfb_ms', s.ttfb?.p95 ?? '');
-  setOutput('mobile_lcp_ms', s.lcpMobile?.p75 ?? '');
-  setOutput('error_rate', s.requestFailureRate ?? '');
-
-  const failures = [];
-  if (parsedBudgetP95 != null) {
-    if (s.ttfb?.p95 == null) failures.push(`p95 TTFB unavailable (budget ${ms(parsedBudgetP95)})`);
-    else if (s.ttfb.p95 > parsedBudgetP95) failures.push(`p95 TTFB ${ms(s.ttfb.p95)} > budget ${ms(parsedBudgetP95)}`);
-  }
-  if (parsedBudgetLcp != null) {
-    const measuredLcp = s.lcpMobile?.p75 ?? s.lcpDesktop?.p75;
-    if (measuredLcp == null) failures.push(`mobile LCP p75 unavailable (budget ${ms(parsedBudgetLcp)})`);
-    else if (measuredLcp > parsedBudgetLcp) failures.push(`mobile LCP p75 ${ms(measuredLcp)} > budget ${ms(parsedBudgetLcp)}`);
-  }
-  if (parsedBudgetErr != null) {
-    if (s.requestFailureRate == null) failures.push(`failure rate unavailable (budget ${parsedBudgetErr}%)`);
-    else if (s.requestFailureRate > parsedBudgetErr / 100) {
-      failures.push(`failure rate ${pct(s.requestFailureRate)} > budget ${parsedBudgetErr}%`);
-    }
-  }
-  if (failOnCaveats && verdict !== 'pass') failures.push(`verdict is ${verdict}`);
-
-  const badge =
-    verdict === 'pass'
-      ? '✅ PASS'
-      : verdict === 'caveats'
-        ? '⚠️ PASS WITH CAVEATS'
-        : verdict === 'fail'
-          ? '❌ FAIL'
-          : '❔ INCONCLUSIVE';
-  let md = `\n## ${badge} — LoadParty launch test\n\n`;
-  md += `**Target:** ${detail.run.url} · **Profile:** ${profile} · **Report:** ${reportUrl}\n\n`;
-  md += `| Metric | Result |\n|---|---|\n`;
-  md += `| Sessions | ${s.sessions} browser${s.protocolVisitors ? ` + ${s.protocolVisitors} protocol` : ''} |\n`;
-  md += `| Requests | ${s.requests} · ${pct(s.requestFailureRate)} failed |\n`;
-  md += `| p95 TTFB | ${ms(s.ttfb?.p95)} (p50 ${ms(s.ttfb?.p50)}) |\n`;
-  md += `| Mobile LCP p75 | ${ms(s.lcpMobile?.p75)}${s.lcpDesktop ? ` (desktop ${ms(s.lcpDesktop.p75)})` : ''} |\n`;
-  md += `| CLS p75 | ${s.clsAll ? s.clsAll.p75.toFixed(2) : '—'} |\n`;
-  md += `| Unique source IPs | ${s.uniqueIps} (${s.verifiedIps} verified) |\n`;
-  if (detail.run.abortReason) md += `| Aborted | ${detail.run.abortReason} |\n`;
-  if (report.findings?.length) {
-    md += `\n### What to fix first\n\n`;
-    for (const f of report.findings.slice(0, 4)) md += `- **${f.severity.toUpperCase()}** — ${f.title}\n`;
-  }
-  if (failures.length) {
-    md += `\n### Budget failures\n\n${failures.map((f) => `- ❌ ${f}`).join('\n')}\n`;
-  }
-  md += `\n[Open the full report](${reportUrl})\n`;
-  summary(md);
-
-  if (failures.length) {
-    for (const f of failures) console.error(`::error::${f}`);
-    process.exitCode = 1;
-  }
+  if(!detail || !['completed','failed','aborted'].includes(detail.run.status))
+    return fail('Detached from '+queued.id+'. The run may continue. Resume from its run ID.');
+  const {run,report}=detail;
+  if(!report?.summary || report.run?.id!==queued.id || !code(run.slug)) return fail('Run did not produce a matching report.');
+  const verdict = run.verdict ?? report.run.verdict;
+  if (!['pass','caveats','fail','inconclusive'].includes(verdict) ||
+      verdict!==report.run.verdict || run.status!==report.run.status)
+    return fail('Inconsistent report status or verdict.');
+  const result=evaluateBudgets(report,opts);
+  const s=report.summary;
+  const link=api+'/r/'+run.slug;
+  output('report_url',link);
+  output('verdict',verdict);
+  output('p95_ttfb_ms',metric(s.ttfb?.p95));
+  output('mobile_lcp_ms',s.lcpMobile?.count>=2?metric(s.lcpMobile.p75):'');
+  output('error_rate',metric(s.requestFailureRate));
+  output('gate_passed',result.ok);
+  const lines=[
+    '## '+verdict.toUpperCase()+' — LoadParty launch test','',
+    'Mode **'+opts.mode+'** · Gate **'+(result.ok?'passed':'failed')+'** · [Private report]('+link+')','',
+    '| Metric | Result |','|---|---:|',
+    '| Browser sessions | '+metric(s.sessions)+' |',
+    '| Requests | '+metric(s.requests)+' |',
+    '| p95 TTFB (ms) | '+metric(s.ttfb?.p95)+' |',
+    '| Mobile LCP p75 (ms) | '+(s.lcpMobile?.count>=2?metric(s.lcpMobile.p75):'unavailable')+' |',
+  ];
+  if(!result.ok) lines.push('','### Budget failures','',...result.failures.map(f=>'- '+f));
+  const summary=lines.join('\n')+'\n';
+  if(process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY,summary);
+  process.stdout.write(summary);
+  if(!result.ok) fail('LoadParty acceptance failed.');
 }
-
-main().catch((err) => fail(err?.message || String(err)));
+main().catch(()=>fail('Request or configuration error. Check the dashboard before retrying.'));

@@ -1,50 +1,42 @@
+# Local developer UI. Requires host networking support. Loopback only.
+# For the protected deployment see docs/OPERATIONS.md.
+name: loadparty-demo
 services:
   app:
     build: .
     image: loadparty/loadparty:local
-    ports:
-      - "4310:4310"
-    env_file:
-      - path: .env
-        required: false
+    network_mode: host
     environment:
-      PORT: 4310
-      HOST: "::"
+      NODE_ENV: development
+      PORT: "4310"
+      HOST: 127.0.0.1
+      PUBLIC_URL: http://127.0.0.1:4310
       DATA_DIR: /data
-      # Inside compose the app is reached at PUBLIC_URL from the browser and from probes.
-      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:4310}
       PROBE_LOCAL: "true"
-      PROBE_REGION: ${PROBE_REGION:-eu}
-      PROBE_JOIN_TOKEN: ${PROBE_JOIN_TOKEN:-change-me-probe-token-min-16c}
-      TRUST_PROXY: ${TRUST_PROXY:-false}
+      PROBE_REGION: local
+      PROBE_MAX_BROWSERS: "8"
+      DEV_AUTH: "false"
+      REQUIRE_DOMAIN_VERIFICATION: "true"
+      ALLOW_ANONYMOUS_QUICK_TEST: "false"
+      ALLOW_PRIVATE_TARGETS: "false"
+      DEMO_ENABLED: "true"
+      DEMO_VISITORS: "6"
+      DEMO_HOLD_SECONDS: "10"
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        export PROBE_JOIN_TOKEN="$$(node -p 'require("node:crypto").randomBytes(32).toString("hex")')"
+        exec node dist/server.js
     volumes:
-      - loadparty-data:/data
+      - demo-data:/data
     init: true
-    shm_size: "1gb"
-    restart: unless-stopped
+    shm_size: 1gb
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4310/api/health"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4310/readyz"]
       interval: 20s
       timeout: 5s
       retries: 5
-      start_period: 20s
-
-  # Optional second region. Start with: docker compose --profile multi-region up
-  probe-us:
-    profiles: ["multi-region"]
-    build: .
-    image: loadparty/loadparty:local
-    command: ["node", "dist/probe.js", "--server", "http://app:4310", "--token", "${PROBE_JOIN_TOKEN:-change-me-probe-token-min-16c}", "--region", "us", "--name", "docker-probe-us", "--max-browsers", "40"]
-    depends_on:
-      app:
-        condition: service_healthy
-    environment:
-      PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
-    init: true
-    shm_size: "1gb"
-    healthcheck:
-      disable: true
-    restart: unless-stopped
-
+      start_period: 30s
 volumes:
-  loadparty-data:
+  demo-data:

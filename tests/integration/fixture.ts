@@ -29,7 +29,7 @@ export async function startFixtureTarget(): Promise<FixtureTarget> {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(`<!doctype html><html><head><meta charset="utf-8"><title>Fixture target</title>${token ? `<meta name="loadparty-site-verification" content="${token}">` : ''}</head><body><h1>Fixture target</h1><p>Local test page.</p><img src="/pixel.png" width="64" height="64" alt=""><script>fetch('/api/ok').then(r=>r.json()).then(d=>{window.__ok=d.ok})</script></body></html>`);
   });
-  await new Promise<void>((r) => server.listen(0, () => r()));
+  await new Promise<void>((r,reject) => {server.once('error',reject);server.listen(0,'127.0.0.1',() => r());});
   const addr = server.address();
   const port = typeof addr === 'object' && addr ? addr.port : 0;
   return {

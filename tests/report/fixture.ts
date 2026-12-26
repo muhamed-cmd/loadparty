@@ -1,59 +1,8 @@
-import type {
-  CheckResult,
-  CohortReport,
-  DeviceReport,
-  EgressReportItem,
-  EndpointReport,
-  ErrorBreakdownItem,
-  ErrorReport,
-  Finding,
-  MethodReport,
-  Percentiles,
-  Provenance,
-  RegionReport,
-  ReportSummary,
-  ReportTimePoint,
-  ResourcesReport,
-  RunReport,
-} from '../../src/core/types.js';
-
-function pc(p50: number, p75: number, p95: number, p99: number, min: number, max: number, mean: number, count: number): Percentiles {
-  return { p50, p75, p95, p99, min, max, mean, count };
-}
+import type { RawRunData, BrowserSession, RunReport } from '../../src/core/types.js';
+import { buildReport } from '../../src/core/report.js';
+import { resolveProfile } from '../../src/core/profiles.js';
 
 const SAMPLE_START = Date.parse('2026-12-17T14:32:00.000Z');
-function iso(msOffsetFromStart: number): string {
-  return new Date(SAMPLE_START + msOffsetFromStart).toISOString();
-}
-
-function series(): ReportTimePoint[] {
-  const out: ReportTimePoint[] = [];
-  for (let t = 0; t <= 150; t++) {
-    let active: number;
-    if (t <= 30) active = Math.round((40 * t) / 30);
-    else if (t <= 120) active = 40;
-    else active = Math.max(0, Math.round((40 * (150 - t)) / 30));
-    const frac = active / 40;
-    const p95 = Math.round(320 + 960 * Math.min(1, frac));
-    const errorRate = t >= 21 && active >= 28 ? 0.02 : 0;
-    const rps = active > 0 ? Math.round(active * 1.7) : 0;
-    out.push({ t, active, rps, p95TtfbMs: active > 0 ? p95 : null, errorRate });
-  }
-  return out;
-}
-
-function egress(prefix: string, count: number, region: string, source: string, startSessions: number): EgressReportItem[] {
-  return Array.from({ length: count }, (_, i) => ({
-    ip: `${prefix}.${i + 1}`,
-    source,
-    family: 'v4' as const,
-    verified: true,
-    regions: [region],
-    role: 'probe' as const,
-    sessions: startSessions + (i % 5),
-  }));
-}
-
 function mockShot(w: number, h: number, title: string, dark = false): string {
   const bg = dark ? '#0e1726' : '#f7f5ff';
   const fg = dark ? '#eef2ff' : '#172036';
@@ -78,173 +27,64 @@ function mockShot(w: number, h: number, title: string, dark = false): string {
 
 const SAMPLE_LABEL = 'Sample report';
 
+// A synthetic trace supplies inputs only. The production reducer owns every displayed result.
 export function sampleReport(): RunReport {
-  const regions: RegionReport[] = [
-    {
-      region: 'EU', visitors: 20, sessions: 84, pageSuccessRate: 1, p95TtfbMs: 720,
-      p75LcpMobileMs: 3600, p75LcpDesktopMs: 1900, p95Ttfb: pc(280, 720, 1280, 2100, 150, 2400, 720, 84),
-      failedRequests: 47, requests: 4100, requestFailureRate: 0.0115, ips: egress('198.51.100', 20, 'EU', 'GCP e2-medium', 0).map((e) => e.ip),
-    },
-    {
-      region: 'US', visitors: 12, sessions: 50, pageSuccessRate: 1, p95TtfbMs: 950,
-      p75LcpMobileMs: 3800, p75LcpDesktopMs: 1950, p95Ttfb: pc(360, 950, 1700, 2600, 180, 3000, 950, 50),
-      failedRequests: 65, requests: 3400, requestFailureRate: 0.0191, ips: egress('203.0.113', 12, 'US', 'GCP e2-medium', 0).map((e) => e.ip),
-    },
-    {
-      region: 'APAC', visitors: 8, sessions: 34, pageSuccessRate: 1, p95TtfbMs: 1710,
-      p75LcpMobileMs: 3900, p75LcpDesktopMs: 2000, p95Ttfb: pc(520, 1710, 2600, 3400, 240, 3800, 1710, 34),
-      failedRequests: 65, requests: 2342, requestFailureRate: 0.0278, ips: egress('192.0.2', 8, 'APAC', 'GCP e2-medium', 0).map((e) => e.ip),
-    },
-  ];
-
-  const summary: ReportSummary = {
-    visitorsRequested: 40, protocolIterations: 0, protocolRequests: 0,
-    browserVisitors: 40, protocolVisitors: 0, sessions: 168, pageSuccessRate: 1, cleanSessions: 40,
-    requests: 9842, failedRequests: 177, requestFailureRate: 0.018, jsErrors: 0,
-    ttfb: pc(380, 640, 1280, 2940, 120, 4100, 640, 168), protocolTtfb: null,
-    lcpDesktop: pc(1200, 1900, 2400, 3100, 800, 4200, 1900, 120),
-    lcpMobile: pc(2400, 3900, 4600, 5200, 1800, 5600, 3900, 48),
-    lcpAll: pc(1500, 2500, 3600, 4800, 800, 5600, 2500, 168),
-    clsAll: pc(0.02, 0.06, 0.14, 0.28, 0, 0.4, 0.06, 168),
-    clsDesktop: pc(0.02, 0.05, 0.12, 0.24, 0, 0.35, 0.05, 120),
-    clsMobile: pc(0.03, 0.07, 0.18, 0.34, 0.01, 0.4, 0.07, 48),
-    tbtDesktop: pc(40, 120, 260, 420, 0, 600, 120, 120),
-    tbtMobile: pc(180, 420, 680, 900, 80, 1100, 420, 48),
-    bytesMedian: 2_600_000, bytesP95: 4_200_000, requestsPerSession: 59,
-    uniqueIps: 40, verifiedIps: 40, coldP95TtfbMs: 2100, warmP95TtfbMs: 1200,
-    peakActive: 40, concurrencyRise: 4,
-  };
-
-  const devices: { desktop: DeviceReport; mobile: DeviceReport } = {
-    desktop: { sessions: 120, visitors: 40, lcp: pc(1200, 1900, 2400, 3100, 800, 4200, 1900, 120), cls: pc(0.02, 0.05, 0.12, 0.24, 0, 0.35, 0.05, 120), tbt: pc(40, 120, 260, 420, 0, 600, 120, 120), ttfb: pc(340, 580, 1180, 2400, 120, 3200, 580, 120), pageSuccessRate: 1, requestFailureRate: 0.016 },
-    mobile: { sessions: 48, visitors: 40, lcp: pc(2400, 3900, 4600, 5200, 1800, 5600, 3900, 48), cls: pc(0.03, 0.07, 0.18, 0.34, 0.01, 0.4, 0.07, 48), tbt: pc(180, 420, 680, 900, 80, 1100, 420, 48), ttfb: pc(420, 760, 1520, 3300, 200, 4100, 760, 48), pageSuccessRate: 1, requestFailureRate: 0.021 },
-  };
-
-  const cohorts: { cold: CohortReport; warm: CohortReport } = {
-    cold: { sessions: 5, ttfb: pc(1400, 2100, 2100, 2600, 900, 2800, 2100, 5), lcp: pc(2200, 3400, 4200, 5000, 1800, 5200, 3400, 5), requestFailureRate: 0.02 },
-    warm: { sessions: 163, ttfb: pc(300, 640, 1200, 2000, 120, 2500, 640, 163), lcp: pc(1400, 2400, 3500, 4700, 800, 5500, 2400, 163), requestFailureRate: 0.017 },
-  };
-
-  const breakdown: ErrorBreakdownItem[] = [
-    { label: '429 rate limited', status: 429, count: 71 },
-    { label: '500 server error', status: 500, count: 46 },
-    { label: 'Network / timeout', count: 60 },
-  ];
-  const endpoints: EndpointReport[] = [
-    { endpoint: '/api/availability', requests: 168, failures: 117, failureRate: 0.696, statuses: { '200': 51, '429': 71, '500': 46 } },
-    { endpoint: '/api/waitlist', requests: 168, failures: 0, failureRate: 0, statuses: { '200': 168 } },
-    { endpoint: '/', requests: 168, failures: 0, failureRate: 0, statuses: { '200': 168 } },
-  ];
-  const errors: ErrorReport = { failedRequests: 177, jsErrors: 0, breakdown, endpoints, jsSamples: [] };
-
-  const resources: ResourcesReport = {
-    byType: [
-      { type: 'image', count: 1240, bytes: 1_820_000 },
-      { type: 'script', count: 590, bytes: 520_000 },
-      { type: 'font', count: 96, bytes: 180_000 },
-      { type: 'stylesheet', count: 130, bytes: 64_000 },
-      { type: 'document', count: 168, bytes: 38_000 },
-    ],
-    thirdParties: [
-      { domain: 'widget.intercom.io', count: 620, bytes: 310_000, timeMs: 42_000 },
-      { domain: 'www.google-analytics.com', count: 168, bytes: 34_000, timeMs: 6_000 },
-    ],
-    slowest: [
-      { url: 'https://northstar.studio/images/hero-workspace.png', type: 'image', status: 200, ms: 3240, bytes: 1_842_000 },
-      { url: 'https://widget.intercom.io/loader.js', type: 'script', status: 200, ms: 2100, bytes: 310_000 },
-      { url: 'https://northstar.studio/main.9f2a.js', type: 'script', status: 200, ms: 640, bytes: 520_000 },
-    ],
-    lcpElements: [{ label: 'img /images/hero-workspace.png', count: 48, bytes: 1_842_000, tag: 'img' }],
-    cacheStatuses: [{ label: 'MISS', count: 5 }, { label: 'HIT', count: 163 }],
-    pageWeightLabel: '2.6 MB',
-  };
-
-  const findings: Finding[] = [
-    {
-      id: 'endpoint-/api/availability', severity: 'high', category: 'api',
-      title: 'Stop `/api/availability` from failing under load',
-      body: 'Every session calls this endpoint on load. Once ~28 visitors were active, it returned 429s, then 500s: 117 of 168 calls failed. The page still rendered, but the availability widget was broken for most visitors.',
-      evidence: ['117 / 168 calls failed (69.6%) · 71 × 429, 46 × 500', 'First failure at ~28 concurrent visitors · 21s into the run', 'Affected all regions · 40 source IPs'],
-      fix: 'Add a 30–60s edge cache or short-TTL store for availability, add jittered retry + graceful fallback UI, and raise or queue around the limit that starts at ~28 concurrent visitors.',
-      prompt: 'Add a 30–60s cache and a jittered retry + fallback UI to GET /api/availability. It returns 429/500 when ~28 visitors load the page concurrently. Move the slow third-party call off the critical path and add a test that simulates 40 concurrent requests.',
-      expected: 'Endpoint failure rate → <1% under the same load', effort: '1–2 hours', owner: 'API',
-    },
-    {
-      id: 'mobile-lcp', severity: 'high', category: 'frontend',
-      title: 'Replace the 1.8 MB hero PNG with responsive AVIF/WebP',
-      body: 'The mobile LCP element is the hero image /images/hero-workspace.png (1,842 KB). On Slow 4G it lands at 3.9s; desktop is 1.9s. CLS is fine (0.06), so this is purely image weight.',
-      evidence: ['Mobile LCP p75 3.9s (target <2.5s) · 48 mobile sessions', 'Desktop LCP p75 1.9s · LCP element: img /images/hero-workspace.png (1.8 MB)', 'Page weight median 2.6 MB'],
-      fix: 'Export AVIF/WebP at 960/1440/1920w with srcset + sizes, add fetchpriority="high" and preload the hero, keep width/height set, and target <200 KB on mobile. Do not lazy-load the LCP image.',
-      prompt: 'Optimize /images/hero-workspace.png for mobile: export AVIF/WebP at 960/1440/1920w, use srcset + sizes, add fetchpriority="high" and a preload hint, keep width/height set. Target <200 KB on mobile; do not lazy-load the LCP image.',
-      expected: 'Mobile LCP 3.9s → ~1.8–2.4s', effort: '30–60 min', owner: 'frontend',
-    },
-    {
-      id: 'cold-start', severity: 'medium', category: 'caching',
-      title: 'Warm the first wave / cache HTML at the edge',
-      body: 'The first 5 sessions (cold cohort) saw p95 TTFB 2.1s; warm sessions saw 1.2s. That is consistent with a function cold start or cache miss on the first wave — exactly when launch-day visitors arrive.',
-      evidence: ['Cold cohort p95 TTFB 2.1s (5 sessions) vs warm 1.2s (163 sessions)', 'HTML cache: MISS × 5 · HIT × 163'],
-      fix: 'Cache the rendered HTML at the edge (short TTL + stale-while-revalidate), or keep the serverless function warm during launch. Add a warm-up request to your launch checklist, then run a second test.',
-      prompt: 'Cache the rendered HTML at the edge (short TTL with stale-while-revalidate) or keep the serverless function warm during launch. Add a warm-up request before launch and re-run the load test.',
-      expected: 'Cold p95 2.1s → <1.3s', effort: '1 hour', owner: 'platform',
-    },
-    {
-      id: 'third-party', severity: 'low', category: 'third-party',
-      title: 'Defer the chat widget and trim third-party JS',
-      body: 'The chat widget is the largest third party (310 KB, 60 network timeouts) and contributes to a 420 ms mobile TBT. It is not needed before first interaction.',
-      evidence: ['Chat widget 310 KB / 60 failed requests', 'Mobile TBT p75 420ms', 'Third parties ≈ 12% of page weight'],
-      fix: 'Load the chat widget on click/idle, after LCP; self-host fonts; review the remaining tags.',
-      prompt: 'Defer non-critical third-party scripts until after LCP or user interaction, self-host fonts, and remove unused tags. Re-check mobile TBT and LCP.',
-      expected: 'Lower mobile TBT and less main-thread contention', effort: '30 min', owner: 'frontend',
-    },
-  ];
-
-  const checks: CheckResult[] = [
-    { name: 'Page availability', status: 'pass', value: '168/168 sessions loaded', detail: 'Did the main HTML document load?' },
-    { name: 'Request failures', status: 'warn', value: '1.8% (177 of 9842)', detail: 'All HTTP requests returning 4xx/5xx or failing at the network layer.' },
-    { name: 'p95 TTFB', status: 'warn', value: '1.28s', detail: 'p50 380ms · p99 2.94s · target <1.2s under load' },
-    { name: 'Mobile LCP p75', status: 'warn', value: '3.9s', detail: 'target <2.5s · 48 mobile-emulated sessions' },
-    { name: 'Desktop LCP p75', status: 'pass', value: '1.9s', detail: 'target <2.0s' },
-    { name: 'CLS p75', status: 'pass', value: '0.06', detail: 'target <0.10' },
-    { name: 'Worst endpoint', status: 'fail', value: '/api/availability · 69.6% failed', detail: '117 of 168 calls failed (71 × 429, 46 × 500)' },
-    { name: 'Cold vs warm cohort', status: 'warn', value: 'cold p95 2.1s vs warm 1.2s', detail: 'First-wave cold starts and CDN misses vs steady state.' },
-  ];
-
-  const provenance: Provenance = {
-    ipMode: 'crowd', ipModeUsed: 'crowd', requestedVisitors: 40, browserVisitors: 40, protocolVisitors: 0,
-    uniqueIps: 40, verifiedIps: 40, ipFamilies: { v4: 40, v6: 0 },
-    ips: [...egress('198.51.100', 20, 'EU', 'GCP e2-medium', 3), ...egress('203.0.113', 12, 'US', 'GCP e2-medium', 3), ...egress('192.0.2', 8, 'APAC', 'GCP e2-medium', 3)],
-    regions: ['EU', 'US', 'APAC'], mobileShare: 0.3, coldCohort: 5,
-    throttling: '30% of browser visitors are mobile-emulated (Slow 4G: 150ms RTT / 1.6 Mbps down, 4× CPU slowdown); desktop sessions are unthrottled.',
-    cacheNote: 'First 5 browser sessions are the cold cohort; the rest are warm. The CDN was not purged; cache headers are reported.',
-    notes: ['40 browser visitors shared 40 verified source IPs.', 'Crowd run produced 40 unique IPs for 40 visitors.'],
-  };
-
-  const method: MethodReport = {
-    toolVersion: '0.1.0', profileName: 'crowd', rampSeconds: 30, holdSeconds: 120, downSeconds: 15,
-    startedAt: iso(0), finishedAt: iso(165_000), totalDurationMs: 165_000,
-    targetUrl: 'https://northstar.studio', targetAddresses: ['104.21.44.10', '104.21.44.11'], hasIpv6: false,
-    probeRegions: ['EU', 'US', 'APAC'],
-    notes: [
-      'Indicative single run: repeat or use a 3-run median for confident p95/p99 and before/after claims.',
-      'Datacenter IPs, not residential visitors: analytics may filter this traffic and some WAFs may challenge it.',
-      'Mobile is emulated (throttled CPU/network), not a real device; TBT/long tasks are a lab proxy for INP.',
-      'Only the tested page and its subresources were exercised; no logins, forms or destructive actions were performed.',
-    ],
-  };
-
-  return {
-    version: '1.0',
-    generatedAt: iso(170_000),
-    run: {
-      id: 'sample', slug: 'sample', url: 'https://northstar.studio', host: 'northstar.studio', label: SAMPLE_LABEL,
-      profile: 'crowd', mode: 'crowd', verdict: 'caveats', status: 'completed', visibility: 'public',
-      sandbox: false, startedAt: iso(0), finishedAt: iso(165_000), durationMs: 165_000,
-      regionLabels: ['EU', 'US', 'APAC'], aborted: false, isDemo: false,
-    },
-    summary, timeSeries: series(), regions, devices, cohorts, errors, resources, findings, checks, provenance, method,
-    screenshots: { desktop: mockShot(640, 400, 'Your workspace, finally in one calm place.'), mobile: mockShot(390, 700, 'Your workspace, finally in one calm place.') },
-    warnings: ['Sample report — all metrics are illustrative and fictional.'],
-  };
+  const {profile} = resolveProfile('crowd',{visitors:40,rampSeconds:10,holdSeconds:120});
+  const url = 'https://northstar.example/';
+  const raw: RawRunData[] = [];
+  let offset = 0;
+  for (const [region,n,prefix] of [['eu',20,'198.51.100'],['us',12,'203.0.113'],['apac',8,'192.0.2']] as const) {
+    const sessions: BrowserSession[] = [];
+    for (let i=0;i<168;i++) {
+      const index=i%40;
+      if (index<offset || index>=offset+n) continue;
+      const id='s'+i;
+      const ip=prefix+'.'+(index-offset+1);
+      const mobile = index%10<3;
+      const t = Math.floor(i/40)*28+Math.floor(index/4);
+      const failed = i>=40 && i<157;
+      const second = i>=60 && i<120;
+      const reqs = i < 98 ? 59 : 58;
+      const status = failed ? 429:200;
+      const atMs = SAMPLE_START + (t+2)*1000;
+      const errors = [];
+      if (failed) errors.push({kind:'http' as const, status:429,url:url+'api/availability',endpoint:'/api/availability',atMs});
+      if (second) errors.push({kind:'http' as const,status:503,url:url+'api/catalogue',endpoint:'/api/catalogue',atMs});
+      if (i<3) errors.push({kind:'js' as const,message:'Fixture error',atMs});
+      sessions.push({id,visitorIndex:index,sessionIndex:Math.floor(i/40),region,device:mobile?'mobile':'desktop',
+        mobileControls:mobile?{device:true,cpu:true,network:true}:undefined,
+        cohort:i<5?'cold':'warm',startedAt:SAMPLE_START+t*1000,startedSecond:t,durationMs:18000,
+        ok:true,status:200,egressIp:ip,egressSource:ip,
+        metrics:{ttfbMs:1280,lcpMs:mobile?3600:1700,cls:.13,tbtMs:100},
+        lcpElement:{tag:'img',url:url+'hero.webp',sizeBytes:750000,paintedArea:135000},
+        requests:{total:reqs,failed:Number(failed)+Number(second),bytes:900000,
+          byType:{document:{count:1,bytes:20000},image:{count:1,bytes:750000},fetch:{count:2,bytes:10000},script:{count:reqs-4,bytes:120000}},
+          endpoints:{'/api/availability':{requests:1,failed:Number(failed),statuses:{[status]:1}},
+            '/api/catalogue':{requests:1,failed:Number(second),statuses:{[second?503:200]:1}},
+            '/':{requests:1,failed:0,statuses:{200:1}},'/hero.webp':{requests:1,failed:0,statuses:{200:1}},
+            '/bundle':{requests:reqs-4,failed:0,statuses:{200:reqs-4}}},
+          slowest:[{url:url+'hero.webp',type:'image',status:200,ms:1400,bytes:750000}],thirdParties:[]},
+        errors,cache:{html:'HIT'}});
+    }
+    const timeSeries = Array.from({length:141},(_,t)=>{
+      const active = sessions.filter(s=>s.startedSecond<=t && s.startedSecond+18>t).length;
+      const events = sessions.filter(s=>s.startedSecond+2===t);
+      return { t,active,browserActive:active,replayActive:0,ttfb:events.map(()=>1280),
+        requests:events.reduce((a,s)=>a+s.requests.total,0),errors:events.reduce((a,s)=>a+s.requests.failed,0) };
+    });
+    raw.push({schemaVersion:2,synced:true,probeId:region,region,jobId:region,startedAt:SAMPLE_START,
+      finishedAt:SAMPLE_START+140000,aborted:false,ipModeRequested:'crowd',ipModeUsed:'crowd',visitorsAssigned:n,
+      browserVisitorsAssigned:n,protocolVisitorsAssigned:0,protocol:null,browserSessions:sessions,timeSeries,
+      egress:Array.from({length:n},(_,i)=>({source:prefix+'.'+(i+1),observedIp:prefix+'.'+(i+1),verified:true,family:'v4',role:'crowd',region})),
+      target:{url,host:'northstar.example',addresses:[],hasIpv6:false},warnings:[],errors:[]});
+    offset += n;
+  }
+  const report=buildReport({profile,raw,run:{id:'sample',slug:'sample',url,host:'northstar.example',label:SAMPLE_LABEL,
+    startedAt:SAMPLE_START,finishedAt:SAMPLE_START+140000,status:'completed',mode:'crowd',profile:'crowd',visibility:'public'},
+    warnings:['All sample data is illustrative and fictional.']});
+  report.generatedAt = report.run.finishedAt;
+  report.screenshots = { desktop:mockShot(640,400,'A sample workspace'), mobile:mockShot(390,700,'A sample workspace') };
+  return report;
 }
 
 function isPlain(o: unknown): o is Record<string, unknown> {

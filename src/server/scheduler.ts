@@ -1,3 +1,6 @@
+import { credits,reserveCredit,sandboxConfig } from './billing.js';
+import { parseResult, progressSchema } from './contracts.js';
+import { percentile } from '../core/stats.js';
 import { BRAND } from '../core/brand.js';
 import { formatPercent, hostnameOf, isPreviewHost, newId, originOf, randomToken, sha256Hex, shareSlug } from '../core/format.js';
 import { PLANS, PROFILE_DEFAULTS, ProfileError, planByName, resolveProfile } from '../core/profiles.js';
@@ -79,7 +82,8 @@ export function toRunPublic(row: RunRow): TestRunPublic {
     mode: row.mode as TestRunPublic['mode'],
     status: row.status as RunStatus,
     verdict: (row.verdict as Verdict | null) ?? undefined,
-    visibility: row.visibility as Visibility,
+    deadlineAt: nowIso(row.deadline_at),
+    visibility: row.visibility==='public' && (row.is_demo || (row.share_until ?? 0)>Date.now()) ? 'public' : 'private',
     isDemo: !!row.is_demo,
     sandbox: !!row.sandbox,
     createdAt: new Date(row.created_at).toISOString(),
@@ -108,13 +112,10 @@ export function toDomainPublic(row: DomainRow): DomainPublic {
 
 export function activeProbes(ctx: SchedulerContext): ProbeRow[] {
   const cutoff = Date.now() - ctx.config.probeStaleMs;
-  const rows = ctx.db
-    .prepare("SELECT * FROM probes WHERE status = 'active' AND last_seen_at >= ? ORDER BY created_at ASC")
-    .all(cutoff) as unknown as ProbeRow[];
-  const fleet = ctx.fleet;
-  // A fleet VM that is shutting down must not receive new jobs even if its last heartbeat is fresh.
-  if (fleet && fleet.isDraining()) return rows.filter((p) => p.region !== fleet.region);
-  return rows;
+  return ctx.db.prepare(`SELECT * FROM probes p WHERE status='active' AND last_seen_at>=?
+    AND (?=0 OR (attested=1 AND canary_at>=?))
+    AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.probe_id=p.id AND j.status IN ('queued','running'))
+    ORDER BY created_at ASC`).all(cutoff, Number(ctx.config.isProd),Date.now()-600000) as unknown as ProbeRow[];
 }
 
 function probeCapacity(p: ProbeRow): number {
@@ -128,7 +129,7 @@ export function presetStatus(ctx: SchedulerContext, name: QuickPresetName = 'eu5
   const capacity = probes.reduce((sum, p) => sum + probeCapacity(p), 0);
   const ready = probes.length > 0 && capacity >= cfg.visitors;
   const fleet = ctx.fleet && ctx.fleet.region === cfg.region ? ctx.fleet : undefined;
-  const available = ready || (!!fleet && probes.length === 0);
+  const available = ready;
   let reason: string | undefined;
   if (!available) {
     reason = probes.length
@@ -139,10 +140,10 @@ export function presetStatus(ctx: SchedulerContext, name: QuickPresetName = 'eu5
     name,
     label: cfg.label || `${cfg.visitors} EU visitors`,
     region: cfg.region,
-    visitors: cfg.visitors,
+    visitors: cfg.visitors, rampSeconds:cfg.rampSeconds, holdSeconds:cfg.holdSeconds,
     available,
     ready,
-    fleet: fleet ? (ready ? 'running' : fleet.state) : 'none',
+    fleet: fleet?.state ?? 'none',
     warmupSeconds: fleet?.cfg.warmupSeconds ?? 0,
     reason,
   };
@@ -159,11 +160,15 @@ export function getMeta(ctx: SchedulerContext): MetaResponse {
   for (const p of probes) {
     const cur = byRegion.get(p.region) ?? { region: p.region, probes: 0 };
     cur.probes++;
-    if (!cur.ipv4 && p.ipv4) cur.ipv4 = p.ipv4;
+
     byRegion.set(p.region, cur);
   }
   const regions = [...byRegion.values()].sort((a, b) => a.region.localeCompare(b.region));
   const defaults = PROFILE_DEFAULTS.launch;
+  const slots = (r:string) => probes.filter(p=>p.region===r).reduce((n,p)=>n+probeCapacity(p),0);
+  const region = regions.find(r=>r.region===ctx.config.probeRegion)?.region ??
+    [...regions].sort((a,b)=>slots(b.region)-slots(a.region))[0]?.region;
+
   return {
     brand: {
       name: BRAND.name,
@@ -189,15 +194,16 @@ export function getMeta(ctx: SchedulerContext): MetaResponse {
       devAuthCodeRequired: !!ctx.config.devAuthCode,
     },
     demo: {
-      enabled: ctx.config.demoEnabled && regions.length > 0,
+      enabled: ctx.config.demoEnabled && probes.some(p=>probeCapacity(p)>=ctx.config.demoVisitors),
       visitors: ctx.config.demoVisitors,
       holdSeconds: ctx.config.demoHoldSeconds,
       url: ctx.config.demoEnabled ? `${ctx.config.publicUrl}/demo-site/` : undefined,
     },
     quickTest: {
-      enabled: regions.length > 0,
-      requireDomainVerification: ctx.config.requireDomainVerification,
-      allowAnonymous: !ctx.config.privateMode && ctx.config.allowAnonymousQuickTest,
+      enabled: (!!region && slots(region) >= ctx.config.quickVisitors) || presetStatus(ctx).ready,
+      region, capacity: region ? slots(region) : 0,
+      requireDomainVerification: ctx.config.isProd || ctx.config.requireDomainVerification,
+      allowAnonymous: false,
       visitors: ctx.config.quickVisitors,
       holdSeconds: ctx.config.quickHoldSeconds,
       rampSeconds: ctx.config.quickRampSeconds,
@@ -257,6 +263,7 @@ export function addDomain(ctx: SchedulerContext, userId: string, input: { url?: 
   const existing = ctx.db
     .prepare('SELECT * FROM domains WHERE user_id = ? AND hostname = ?')
     .get(userId, hostname) as unknown as DomainRow | undefined;
+  if (existing && existing.origin !== origin) throw new SchedulerError('ORIGIN_CONFLICT', 'Remove the old origin and verify the new one first.',409);
   if (existing) return existing;
   const id = newId('dom');
   const token = `lpv_${randomToken(24)}`;
@@ -323,7 +330,7 @@ export function deleteDomain(ctx: SchedulerContext, userId: string, domainId: st
 
 function monthStart(now = Date.now()): number {
   const d = new Date(now);
-  return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
 }
 
 function parseVisitors(value: unknown, fallback: number): number {
@@ -373,6 +380,7 @@ export interface CreateRunOptions {
   quick?: boolean;
   /** One-click server-defined preset (implies quick): fixed region, visitor count and single page view each. */
   preset?: QuickPresetName;
+  intent?: string;
   clientIp?: string;
 }
 
@@ -380,6 +388,31 @@ export interface CreateRunResult {
   run: TestRunPublic;
   row: RunRow;
   warnings: string[];
+}
+
+function checkIntent(ctx: SchedulerContext, uid: string, key: string, fingerprint: string): CreateRunResult | undefined {
+  const prior = ctx.db.prepare('SELECT * FROM intents WHERE user_id=? AND intent=?').get(uid,key);
+  if (!prior) return;
+  if (prior.cancelled || prior.fingerprint!==fingerprint) throw new SchedulerError('INTENT_CONFLICT','Intent cancelled or already used for a different request.',409);
+  const row = getRunById(ctx,String(prior.run_id));
+  if (!row) throw new SchedulerError('INTENT_GONE','This intent was already used.',410);
+  return {row,run:toRunPublic(row),warnings:[]};
+}
+
+function isLocalFixture(config:Config, url:string) {
+  return !config.isProd && config.allowPrivateTargets && ['localhost','127.0.0.1','[::1]'].includes(new URL(url).hostname);
+}
+
+export function quota(ctx:SchedulerContext, key:string, max:number, windowMs:number) {
+  if (windowMs<=0) return {allowed:true,retryAfterMs:0};
+  const now=Date.now();
+  const id=sha256Hex(key);
+  ctx.db.prepare('DELETE FROM limits WHERE expires_at<=?').run(now);
+  const row=ctx.db.prepare(`INSERT INTO limits(digest,count,expires_at)
+    SELECT ?,1,? WHERE (SELECT COUNT(*) FROM limits)<50000 OR EXISTS(SELECT 1 FROM limits WHERE digest=?)
+    ON CONFLICT(digest) DO UPDATE SET count=min(count+1,?)
+    RETURNING count,expires_at`).get(id,now+windowMs,id,max+1);
+  return {allowed:!!row && Number(row.count)<=max,retryAfterMs:row?Number(row.expires_at)-now:windowMs};
 }
 
 export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult> {
@@ -393,6 +426,18 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
   if (!input || typeof input.url !== 'string' || !input.url.trim()) {
     throw new SchedulerError('INVALID_INPUT', 'A URL is required.');
   }
+  if (!demo && !user) throw new SchedulerError('UNAUTHORIZED','Sign in before running a test.',401);
+  const fingerprint=sha256Hex(JSON.stringify([input,quick,opts.preset]));
+  if (user && opts.intent) {
+    const prior=checkIntent(ctx,user.id,opts.intent,fingerprint);
+    if (prior) return prior;
+  }
+  if (config.isProd && !demo && !config.requireDomainVerification) throw new SchedulerError('CONFIG','Ownership verification required.',503);
+  if (!demo && !quota(ctx,'submission:'+user!.id,30,60000).allowed)
+    throw new SchedulerError('RATE_LIMITED','Too many requests.',429);
+  if (!demo && (input.url.includes('?') || input.url.includes('#') || input.url.length>2048))
+    throw new SchedulerError('PRIVATE_URL','Remove query parameters and fragments before running a test.');
+  if (!demo && input.visibility==='public') throw new SchedulerError('PRIVATE_FIRST','Publish a summary after reviewing the private report.');
   const probes = activeProbes(ctx);
   if (!probes.length && !preset) {
     throw new SchedulerError(
@@ -403,15 +448,11 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
   }
 
   const basePlan = user ? planByName(user.plan as 'free' | 'pro' | 'agency') : planByName('pro');
-  // Presets are server-defined; their size is part of the preset, not a user knob.
-  const plan = preset
-    ? {
-        ...basePlan,
-        maxVisitors: Math.max(basePlan.maxVisitors, preset.visitors),
-        maxHoldSeconds: Math.max(basePlan.maxHoldSeconds, preset.holdSeconds),
-        maxRampSeconds: Math.max(basePlan.maxRampSeconds, preset.rampSeconds),
-      }
-    : basePlan;
+  const plan = basePlan;
+  if (preset && (preset.visitors>plan.maxVisitors || preset.holdSeconds>plan.maxHoldSeconds || preset.rampSeconds>plan.maxRampSeconds))
+    throw new SchedulerError('PLAN_REQUIRED','This preset exceeds your current plan.',403);
+  if(config.isProd && !demo && opts.intent===undefined)
+    throw new SchedulerError('INVALID_INTENT','Provide a unique Idempotency-Key.',400);
   const profileName: ProfileName = quick ? 'launch' : ((input.profile ?? 'launch') as ProfileName);
   if (!['launch', 'scale', 'crowd'].includes(profileName)) {
     throw new SchedulerError('INVALID_INPUT', 'Unknown test profile.');
@@ -426,7 +467,11 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     if (activeDemo.c >= config.demoMaxConcurrent) {
       throw new SchedulerError('DEMO_BUSY', 'The demo is busy right now. Try again in a few seconds.', 429);
     }
-    const regionProbes = probes;
+    const requestedDemo=parseVisitors(input.visitors,config.demoVisitors);
+    if(config.isProd && (requestedDemo>config.demoVisitors || (input.holdSeconds??0)>config.demoHoldSeconds || (input.rampSeconds??0)>30))
+      throw new SchedulerError('DEMO_LIMIT','Choose a workload within the advertised demonstration limits.');
+    const regionProbes=probes.filter(p=>probeCapacity(p)>=requestedDemo);
+    if(!regionProbes.length) throw new SchedulerError('CAPACITY','No worker can fit this demonstration.',503);
     // The demo target is served by this instance (often via localhost), so prefer the embedded probe's region.
     const homeRegion = regionProbes.some((p) => p.region === config.probeRegion)
       ? config.probeRegion
@@ -435,7 +480,9 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     const selected = regionProbes.filter((p) => p.region === firstRegion);
     if (!selected.length) selected.push(...regionProbes.filter((p) => p.region === homeRegion));
     const demoUrl = config.demoTargetUrl || `${config.publicUrl}/demo-site/`;
-    const target = await validateTarget(demoUrl, { allowPrivateTargets: true });
+    if (new URL(demoUrl).pathname!=='/demo-site/' || (!isLocalFixture(config,demoUrl) && new URL(demoUrl).origin !== new URL(config.publicUrl).origin))
+      throw new SchedulerError('DEMO_SCOPE','Demo target must be the built-in fixture.');
+    const target = await validateTarget(demoUrl, { allowPrivateTargets: !config.isProd });
     const resolved = resolveProfile(
       'launch',
       {
@@ -460,7 +507,7 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
       probes: [selected[0]!],
       isDemo: true,
       sandbox: false,
-      visibility: 'public',
+      visibility: config.privateMode ? 'private' : 'public',
       regionLabels: [selected[0]!.region],
       warnings: [],
       label: 'Demo site',
@@ -468,16 +515,8 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     });
   }
 
-  if (!user) {
-    if (!quick || config.privateMode || !config.allowAnonymousQuickTest) {
-      throw new SchedulerError(
-        config.privateMode ? 'PRIVATE_INSTANCE' : 'UNAUTHORIZED',
-        config.privateMode ? 'Sign in with the owner account to run a test.' : 'Sign in to run a test.',
-        401,
-      );
-    }
-  }
-
+  if (!user) throw new SchedulerError('UNAUTHORIZED','Sign in first.',401);
+  const hasCredit=()=>!!sandboxConfig() && plan.name==='free' && credits(db,user.id)>0;
   const exemptMonthlyQuota = !user || (config.privateMode && isOwnerUser(config, user));
 
   // Fast pre-flight quota checks (re-verified atomically inside persistRun).
@@ -495,9 +534,9 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     }
     if (!exemptMonthlyQuota) {
       const usedThisMonth = db
-        .prepare('SELECT COUNT(*) AS c FROM runs WHERE user_id = ? AND is_demo = 0 AND created_at >= ?')
+        .prepare('SELECT COUNT(*) AS c FROM usage_ledger WHERE user_id = ? AND state != \'refunded\' AND created_at >= ?')
         .get(user.id, monthStart(now)) as { c: number };
-      if (usedThisMonth.c >= plan.maxTestsPerMonth) {
+      if (usedThisMonth.c >= plan.maxTestsPerMonth && !hasCredit()) {
         throw new SchedulerError(
           'QUOTA',
           `You've used all ${plan.maxTestsPerMonth} tests included in the ${plan.label} plan this month. Upgrade to run more, or use the open-source CLI locally.`,
@@ -518,17 +557,16 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
   let target;
   try {
     target = await validateTarget(input.url, { allowPrivateTargets: config.allowPrivateTargets });
-    if (!config.allowPrivateTargets) {
-      await validateRedirectChain(target.url, {
-        allowPrivateTargets: false,
-        sameSiteHost: config.requireDomainVerification ? target.hostname : undefined,
-      });
+    if (!isLocalFixture(config,target.url) && (!config.isProd || config.probeLocal)) {
+      throw new SchedulerError('ISOLATION_REQUIRED','Only local fixtures may run on a development or embedded worker.',403);
     }
   } catch (err) {
     if (err instanceof SafetyError) throw new SchedulerError(err.code, err.message, err.status);
     throw err;
   }
   const hostname = target.hostname;
+  if (!quota(ctx,'target:'+hostname,20,60000).allowed)
+    throw new SchedulerError('RATE_LIMITED','Too many tests for this target.',429);
 
   // Requested regions. The embedded (home) probe's region is preferred, then regions with more capacity.
   const capacityByRegion = new Map<string, number>();
@@ -583,51 +621,13 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
   }
   if (!requested.length) throw new SchedulerError('NO_PROBES', 'No probes are online.', 503);
 
-  // Ownership verification: skipped when config.requireDomainVerification is false (zero-setup URL-only default).
-  let sandbox = false;
-  if (config.requireDomainVerification) {
-    const row = user
-      ? (db
-          .prepare('SELECT * FROM domains WHERE user_id = ? AND hostname = ?')
-          .get(user.id, hostname) as unknown as DomainRow | undefined)
-      : undefined;
-    if (row) {
-      const verified = await verifyAndUpdateDomain(ctx, row);
-      if (!verified.verified) {
-        if (previewEligible(hostname)) {
-          sandbox = true;
-        } else {
-          throw new SchedulerError(
-            'DOMAIN_UNVERIFIED',
-            `We couldn't verify ${hostname} right now. Add the DNS TXT record, meta tag or /.well-known file and check verification again.`,
-            403,
-            { hostname, domainId: row.id },
-          );
-        }
-      }
-    } else if (previewEligible(hostname)) {
-      sandbox = true;
-    } else {
-      throw new SchedulerError(
-        'DOMAIN_UNVERIFIED',
-        `Verify ${hostname} before running a test. Add it under Domains and publish the DNS TXT record, meta tag or /.well-known file.`,
-        403,
-        { hostname },
-      );
-    }
-  }
-
-  if (sandbox) {
-    if (!quick && (input.visibility ?? 'private') === 'public') {
-      throw new SchedulerError('SANDBOX_PRIVATE', 'Sandbox runs for unverified preview URLs are always private.');
-    }
-  }
-
-  const activeForDomain = db
-    .prepare("SELECT COUNT(*) AS c FROM runs WHERE host = ? AND status IN ('queued','running','aggregating')")
-    .get(hostname) as { c: number };
-  if (activeForDomain.c > 0) {
-    throw new SchedulerError('DOMAIN_ACTIVE', 'A test is already running for this domain. Wait for it to finish.', 409);
+  const sandbox = false;
+  if (config.requireDomainVerification || !isLocalFixture(config,target.url)) {
+    const row = db.prepare('SELECT * FROM domains WHERE user_id=? AND hostname=? AND origin=? AND verified=1')
+      .get(user.id,hostname,target.origin) as unknown as DomainRow | undefined;
+    if (!row || !(await verifyAndUpdateDomain(ctx,row))?.verified)
+      throw new SchedulerError('DOMAIN_UNVERIFIED','Verify this exact origin under Domains before starting a test.',403,{hostname});
+    if (config.isProd) await validateRedirectChain(target.url,{allowPrivateTargets:false,sameSiteHost:hostname});
   }
 
   if (sandbox) {
@@ -635,6 +635,10 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     requested = [requested[0]!];
   }
 
+  if (opts.intent) {
+    const prior=checkIntent(ctx,user.id,opts.intent,fingerprint);
+    if (prior) return prior;
+  }
   const matching = probes.filter((p) => requested.includes(p.region));
   const selected = orderProbesRoundRobin(matching, requested);
   if (!selected.length) throw new SchedulerError('NO_PROBES', 'No probes are online in the requested regions.', 503);
@@ -652,24 +656,24 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     if (!quick && input.ipMode === 'byop') {
       throw new SchedulerError(
         'BYOP_HOSTED',
-        'BYOP proxies are supported in the open-source CLI. Hosted BYOP is coming later.',
+        'BYOP proxies are supported in the local CLI only.',
         400,
       );
     }
     if ((profileName === 'crowd' || ipModeInput === 'crowd') && !plan.allowCrowd) {
       throw new SchedulerError(
         'PLAN_REQUIRED',
-        'Crowd mode (unique IPv4s / owned IP pool) is a Founder feature. Upgrade to run it, or use the open-source CLI with your own egress IPs.',
+        'Crowd mode is unavailable for this account. Use a supported browser profile.',
         403,
       );
     }
     if (!plan.allowCustomIpMode && ipModeInput && ipModeInput !== 'auto') {
-      throw new SchedulerError('PLAN_REQUIRED', 'Custom IP modes are a Founder feature.', 403);
+      throw new SchedulerError('PLAN_REQUIRED', 'Custom IP modes are unavailable for this account.', 403);
     }
     const defaultVisitors = preset
       ? preset.visitors
       : useFastDefaults
-        ? Math.max(1, Math.min(config.quickVisitors, availableCap))
+        ? config.quickVisitors
         : PROFILE_DEFAULTS[profileName].visitors;
     const defaultHold = preset
       ? preset.holdSeconds
@@ -712,27 +716,19 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
       plan,
     );
     profile = resolved.profile;
-    if (preset) {
-      profile = { ...profile, abort: { errorRate: 0.5, p95TtfbMs: 25_000, windowSeconds: 15 } };
-    }
+    if (profile.visitors !== (quick ? defaultVisitors : input.visitors ?? defaultVisitors) ||
+        (input.holdSeconds!==undefined && input.holdSeconds!==profile.holdSeconds) ||
+        (input.rampSeconds!==undefined && input.rampSeconds!==profile.rampSeconds))
+      throw new SchedulerError('PLAN_REQUIRED','Requested workload is outside supported plan limits.',403);
     warnings = resolved.warnings;
   } catch (err) {
     if (err instanceof ProfileError) throw new SchedulerError('PLAN_REQUIRED', err.message, 403);
     throw err;
   }
 
-  const visibility: Visibility = sandbox
-    ? 'private'
-    : !user
-      ? 'public'
-      : !quick && input.visibility === 'public'
-        ? 'public'
-        : 'private';
-  if (preset && ctx.fleet && ctx.fleet.region === preset.region) ctx.fleet.noteActivity();
+  const visibility: Visibility = 'private';
   return persistRun({
-    ctx,
-    user,
-    plan,
+    ctx, user, plan, intent:opts.intent, fingerprint,
     exemptMonthlyQuota,
     input: quick ? { url: input.url, profile: 'launch' } : input,
     profile,
@@ -748,6 +744,8 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
 }
 
 interface PersistArgs {
+  intent?: string;
+  fingerprint?: string;
   ctx: SchedulerContext;
   user: UserRow | null;
   plan: ReturnType<typeof planByName>;
@@ -848,8 +846,9 @@ function persistRun(args: PersistArgs): CreateRunResult {
       ipMode: profile.ipMode,
       echoUrl: config.echoUrl || `${config.publicUrl}/api/ip`,
       egressSources: isDemo && config.demoEgressSources.length ? config.demoEgressSources : undefined,
-      allowPrivateTargets: config.allowPrivateTargets || isDemo,
-      allowCrossSiteRedirects: !config.requireDomainVerification,
+      allowPrivateTargets: isLocalFixture(config,target.url) || (isDemo && !config.isProd && ['127.0.0.1','localhost','[::1]'].includes(new URL(target.url).hostname)),
+      startAt: selected.length>1 ? now+15000 : undefined,
+      allowCrossSiteRedirects: false,
       deadlineAt: deadline,
       abortPolicy: profile.abort,
     };
@@ -862,6 +861,16 @@ function persistRun(args: PersistArgs): CreateRunResult {
   // Atomic transaction prevents concurrent request TOCTOU bypass of concurrency/monthly limits.
   db.exec('BEGIN IMMEDIATE');
   try {
+    if (user && args.intent) {
+      const prior=checkIntent(ctx,user.id,args.intent,args.fingerprint!);
+      if (prior) { db.exec('COMMIT'); return prior; }
+    }
+    const idle = new Set(activeProbes(ctx).map(p=>p.id));
+    if (jobProbes.some(p=>!idle.has(p.id))) throw new SchedulerError('BUSY','Probe capacity is already reserved.',409);
+    if (Number(db.prepare("SELECT COUNT(*) AS n FROM runs WHERE status IN ('queued','running','aggregating')").get()?.n)>=config.maxActiveTests)
+      throw new SchedulerError('BUSY','The test queue is full.',503);
+    if (user && db.prepare('SELECT plan FROM users WHERE id=?').get(user.id)?.plan!==plan.name)
+      throw new SchedulerError('PLAN_CHANGED','Plan changed. Review and retry.',409);
     if (isDemo) {
       const activeDemo = db
         .prepare("SELECT COUNT(*) AS c FROM runs WHERE is_demo = 1 AND status IN ('queued','running','aggregating')")
@@ -884,9 +893,11 @@ function persistRun(args: PersistArgs): CreateRunResult {
         }
         if (!exemptMonthlyQuota) {
           const usedThisMonth = db
-            .prepare('SELECT COUNT(*) AS c FROM runs WHERE user_id = ? AND is_demo = 0 AND created_at >= ?')
+            .prepare('SELECT COUNT(*) AS c FROM usage_ledger WHERE user_id = ? AND state != \'refunded\' AND created_at >= ?')
             .get(user.id, monthStart(now)) as { c: number };
-          if (usedThisMonth.c >= plan.maxTestsPerMonth) {
+          if (usedThisMonth.c >= plan.maxTestsPerMonth && plan.name==='free' && sandboxConfig() && credits(db,user.id)>0) {
+            reserveCredit(db,user.id,runId);
+          } else if (usedThisMonth.c >= plan.maxTestsPerMonth) {
             throw new SchedulerError(
               'QUOTA',
               `You've used all ${plan.maxTestsPerMonth} tests included in the ${plan.label} plan this month. Upgrade to run more, or use the open-source CLI locally.`,
@@ -937,6 +948,11 @@ function persistRun(args: PersistArgs): CreateRunResult {
       now,
       deadline,
     );
+    if (user) {
+      if (args.intent) db.prepare('INSERT INTO intents(user_id,intent,fingerprint,run_id,created_at) VALUES(?,?,?,?,?)')
+        .run(user.id,args.intent,args.fingerprint!,runId,now);
+      if (!exemptMonthlyQuota) db.prepare("INSERT INTO usage_ledger VALUES(?,?,?,'reserved')").run(runId,user.id,now);
+    }
     for (let i = 0; i < jobSpecs.length; i++) {
       const spec = jobSpecs[i]!;
       const probe = jobProbes[i]!;
@@ -1003,6 +1019,7 @@ export function registerProbe(
     egressSources?: string[];
     maxBrowsers?: number;
     version?: string;
+    canary?: boolean; attested?: boolean;
   },
 ): { probeId: string; secret: string; heartbeatSeconds: number } {
   const { db } = ctx;
@@ -1014,10 +1031,14 @@ export function registerProbe(
     ? input.egressSources.filter((s) => typeof s === 'string' && s.trim()).slice(0, 256)
     : [];
   const now = Date.now();
+  if (ctx.config.isProd && (!input.attested || !input.canary || input.version!==BRAND.version))
+    throw new SchedulerError('ISOLATION_REQUIRED','Worker version, browser check and isolation attestation required.',403);
+  db.exec('BEGIN IMMEDIATE');
+  try {
   const oldProbes = db
-    .prepare("SELECT id FROM probes WHERE name = ? AND region = ? AND status = 'active'")
+    .prepare("SELECT id FROM probes WHERE name = ? AND region = ? AND status IN ('active','stale')")
     .all(name, region) as unknown as { id: string }[];
-  db.prepare("UPDATE probes SET status = 'offline' WHERE name = ? AND region = ? AND status = 'active'").run(
+  db.prepare("UPDATE probes SET status = 'offline' WHERE name = ? AND region = ? AND status IN ('active','stale')").run(
     name,
     region,
   );
@@ -1037,9 +1058,16 @@ export function registerProbe(
     now,
     'active',
   );
+  db.prepare('UPDATE probes SET attested=?,canary_at=? WHERE id=?').run(Number(!!input.attested),input.canary?now:null,id);
   for (const old of oldProbes) {
-    db.prepare("UPDATE jobs SET probe_id = ? WHERE probe_id = ? AND status = 'queued'").run(id, old.id);
+    // Never move unacknowledged work into a new worker generation.
+    db.prepare(`UPDATE jobs SET status='failed',abort_requested=1,error='Worker generation replaced',finished_at=?
+      WHERE probe_id=? AND status IN ('queued','running')`).run(now,old.id);
   }
+  db.exec('COMMIT');
+  } catch(e) { db.exec('ROLLBACK'); throw e; }
+  for(const row of db.prepare("SELECT DISTINCT run_id FROM jobs WHERE status='failed' AND finished_at=?").all(now))
+    finalizeRun(ctx,String(row.run_id));
   if (ctx.fleet && ctx.fleet.region === region) ctx.fleet.noteActivity();
   return { probeId: id, secret, heartbeatSeconds: 8 };
 }
@@ -1047,14 +1075,16 @@ export function registerProbe(
 export function heartbeatProbe(
   ctx: SchedulerContext,
   probeId: string,
-  payload?: { load?: number; currentJobId?: string | null },
+  payload?: { load?: number; currentJobId?: string | null; canary?:boolean },
 ): { ok: true; abortAll: boolean } {
   const now = Date.now();
-  ctx.db.prepare("UPDATE probes SET last_seen_at = ?, status = 'active' WHERE id = ?").run(now, probeId);
+  const update=ctx.db.prepare("UPDATE probes SET last_seen_at=?, status='active' WHERE id=? AND status IN ('active','stale')").run(now,probeId);
+  if (!update.changes) return {ok:true,abortAll:true};
+  if (payload?.canary!==undefined) ctx.db.prepare('UPDATE probes SET canary_at=? WHERE id=?').run(payload.canary?now:null,probeId);
   if (payload?.currentJobId) {
     ctx.db
-      .prepare("UPDATE jobs SET lease_expires_at = ? WHERE id = ? AND probe_id = ? AND status = 'running'")
-      .run(now + jobLeaseMs(ctx.config), payload.currentJobId, probeId);
+      .prepare("UPDATE jobs SET lease_expires_at = ? WHERE id = ? AND probe_id = ? AND status = 'running' AND lease_expires_at>? AND abort_requested=0")
+      .run(now + jobLeaseMs(ctx.config), payload.currentJobId, probeId,now);
   }
   return { ok: true, abortAll: false };
 }
@@ -1062,10 +1092,14 @@ export function heartbeatProbe(
 export function claimJob(ctx: SchedulerContext, probe: ProbeRow): { job: JobSpec | null } {
   const { db, config } = ctx;
   const now = Date.now();
-  db.prepare("UPDATE probes SET last_seen_at = ?, status = 'active' WHERE id = ?").run(now, probe.id);
+  db.prepare("UPDATE probes SET last_seen_at = ? WHERE id = ? AND status='active'").run(now, probe.id);
   const row = db
-    .prepare("SELECT * FROM jobs WHERE probe_id = ? AND status = 'queued' ORDER BY created_at ASC LIMIT 1")
-    .get(probe.id) as unknown as JobRow | undefined;
+    .prepare(`SELECT j.* FROM jobs j JOIN runs r ON j.run_id=r.id JOIN probes p ON p.id=j.probe_id
+      WHERE j.probe_id=? AND j.status='queued' AND r.status IN ('queued','running') AND p.status='active'
+      AND (?=0 OR (p.attested=1 AND p.canary_at>=?))
+      AND NOT EXISTS (SELECT 1 FROM jobs WHERE probe_id=p.id AND status='running')
+      ORDER BY j.created_at ASC LIMIT 1`)
+    .get(probe.id,Number(config.isProd),now-600000) as unknown as JobRow | undefined;
   if (!row) return { job: null };
   const run = db.prepare('SELECT * FROM runs WHERE id = ?').get(row.run_id) as unknown as RunRow | undefined;
   if (!run || !ACTIVE_STATUSES.includes(run.status as RunStatus)) return { job: null };
@@ -1089,14 +1123,23 @@ export function claimJob(ctx: SchedulerContext, probe: ProbeRow): { job: JobSpec
     finalizeRun(ctx, run.id);
     return { job: null };
   }
-  const freshDeadline = Math.max(run.deadline_at, computeRunDeadline(now, spec.profile, config.testDeadlineGraceMs));
-  spec.deadlineAt = freshDeadline;
-  db.prepare(
-    "UPDATE jobs SET status = 'running', job_json = ?, assigned_at = ?, started_at = ?, lease_expires_at = ? WHERE id = ?",
-  ).run(JSON.stringify(spec), now, now, now + jobLeaseMs(config), row.id);
-  db.prepare(
-    "UPDATE runs SET status = 'running', started_at = COALESCE(started_at, ?), deadline_at = ? WHERE id = ? AND status IN ('queued','running')",
-  ).run(now, freshDeadline, run.id);
+  if (now-run.created_at>30000 || (config.isProd && !run.is_demo && !db.prepare(
+      'SELECT 1 FROM domains WHERE user_id=? AND origin=? AND verified=1 AND last_checked_at>=?'
+    ).get(run.user_id,new URL(run.url).origin,now-60000))) {
+    db.prepare("UPDATE jobs SET status='failed',finished_at=?,error='Queue or ownership expired' WHERE id=? AND status='queued'").run(now,row.id);
+    finalizeRun(ctx,run.id);
+    return {job:null};
+  }
+  spec.deadlineAt=run.deadline_at-config.testDeadlineGraceMs;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const claim=db.prepare(`UPDATE jobs SET status='running',job_json=?,assigned_at=?,started_at=?,lease_expires_at=?
+      WHERE id=? AND status='queued' AND abort_requested=0 AND EXISTS (SELECT 1 FROM runs WHERE id=? AND status IN ('queued','running') AND abort_requested=0)`)
+      .run(JSON.stringify(spec),now,now,now+jobLeaseMs(config),row.id,run.id);
+    if(!claim.changes) { db.exec('ROLLBACK');return {job:null}; }
+    db.prepare("UPDATE runs SET status='running',started_at=COALESCE(started_at,?) WHERE id=?").run(now,run.id);
+    db.exec('COMMIT');
+  } catch(e){db.exec('ROLLBACK');throw e;}
   if (ctx.fleet && ctx.fleet.region === probe.region) ctx.fleet.noteActivity();
   return { job: spec };
 }
@@ -1121,7 +1164,7 @@ function aggregateRunProgress(jobs: JobRow[], now: number): RunProgress {
   let maxT = 0;
   let totalActive = 0;
   let totalRps = 0;
-  let maxP95: number | null = null;
+  const ttfbs:number[]=[];
   let totalSessions = 0;
   let totalRequests = 0;
   let weightedErrors = 0;
@@ -1136,20 +1179,19 @@ function aggregateRunProgress(jobs: JobRow[], now: number): RunProgress {
     } catch {
       continue;
     }
-    const isRunning = j.status === 'running';
+    const isRunning = j.status === 'running' && now-p.updatedAt<=10000;
     if (p.t > maxT) maxT = p.t;
     if (isRunning) {
       totalActive += Math.max(0, p.active || 0);
       totalRps += Math.max(0, p.rps || 0);
     }
-    if (p.p95TtfbMs != null && Number.isFinite(p.p95TtfbMs)) {
-      maxP95 = maxP95 == null ? p.p95TtfbMs : Math.max(maxP95, p.p95TtfbMs);
-    }
+    if(isRunning && now-p.updatedAt<=10000 && p.windowTtfb) ttfbs.push(...p.windowTtfb);
     totalSessions += Math.max(0, p.sessions || 0);
     totalRequests += Math.max(0, p.requests || 0);
-    const weight = Math.max(1, p.requests || p.active || 1);
-    weightedErrors += (p.errorRate || 0) * weight;
-    weightSum += weight;
+    if(isRunning && now-p.updatedAt<=10000){
+      weightedErrors+=p.windowErrors ?? 0;
+      weightSum+=p.windowRequests ?? 0;
+    }
     if (p.screenshots) {
       screenshots = sanitizeLiveScreenshots(p.screenshots, screenshots);
     }
@@ -1159,7 +1201,7 @@ function aggregateRunProgress(jobs: JobRow[], now: number): RunProgress {
     t: maxT,
     active: totalActive,
     rps: totalRps,
-    p95TtfbMs: maxP95,
+    p95TtfbMs: percentile(ttfbs,0.95), windowRequests:weightSum, windowErrors:weightedErrors,
     errorRate: weightSum > 0 ? weightedErrors / weightSum : 0,
     sessions: totalSessions,
     requests: totalRequests,
@@ -1183,6 +1225,12 @@ export function recordProgress(
   const run = db.prepare('SELECT * FROM runs WHERE id = ?').get(job.run_id) as unknown as RunRow | undefined;
   if (!run) throw new SchedulerError('NOT_FOUND', 'Run not found.', 404);
 
+  if (job.status!=='running'||run.status!=='running'||(job.lease_expires_at??0)<=now||run.deadline_at<=now)
+    throw new SchedulerError('STALE_JOB','This attempt has ended.',409);
+  if(job.progress_json && payload.t < (JSON.parse(job.progress_json) as RunProgress).t)
+    return {ok:true,abort:!!job.abort_requested};
+  if(!progressSchema.safeParse(payload).success) throw new SchedulerError('INVALID_PROGRESS','Malformed progress.',400);
+  if(job.abort_requested || run.abort_requested) return {ok:true,abort:true,reason:'Cancellation requested'};
   let prevJobShots: { desktop?: string; mobile?: string } | undefined;
   if (job.progress_json) {
     try {
@@ -1193,6 +1241,7 @@ export function recordProgress(
   }
   const mergedJobShots = sanitizeLiveScreenshots(payload.screenshots, prevJobShots);
   const jobProgress: RunProgress = {
+    windowRequests:payload.windowRequests,windowErrors:payload.windowErrors,windowTtfb:payload.windowTtfb,
     t: Number(payload.t) || 0,
     active: Math.max(0, Math.round(Number(payload.active) || 0)),
     rps: Number(payload.rps) || 0,
@@ -1206,7 +1255,7 @@ export function recordProgress(
   db.prepare(
     'UPDATE jobs SET progress_json = ?, started_at = COALESCE(started_at, ?), lease_expires_at = ? WHERE id = ?',
   ).run(JSON.stringify(jobProgress), now, now + jobLeaseMs(config), jobId);
-  db.prepare("UPDATE probes SET last_seen_at = ?, status = 'active' WHERE id = ?").run(now, probe.id);
+  db.prepare("UPDATE probes SET last_seen_at = ? WHERE id = ? AND status='active'").run(now, probe.id);
 
   const allJobs = db.prepare('SELECT * FROM jobs WHERE run_id = ?').all(run.id) as unknown as JobRow[];
   const progress = aggregateRunProgress(allJobs, now);
@@ -1223,20 +1272,32 @@ export function recordProgress(
   db.prepare(
     'UPDATE runs SET progress_json = ?, progress_history_json = ?, status = CASE WHEN status = ? THEN ? ELSE status END, started_at = COALESCE(started_at, ?) WHERE id = ?',
   ).run(JSON.stringify(progress), JSON.stringify(history), 'queued', 'running', now, run.id);
-  const abort = !!(job.abort_requested || run.abort_requested);
+  const policy=(JSON.parse(job.job_json) as JobSpec).abortPolicy;
+  const unsafe=(p:RunProgress)=> ((p.windowRequests??0)>=3 && (p.windowErrors??0)===(p.windowRequests??0)) ||
+    ((p.windowRequests??0)>=20 && (p.errorRate>=policy.errorRate || (p.p95TtfbMs??0)>=policy.p95TtfbMs));
+  const exactWindow=payload.windowRequests && payload.windowErrors!==undefined
+    ? {...jobProgress,errorRate:payload.windowErrors/payload.windowRequests} : jobProgress;
+  const abort = unsafe(progress) || unsafe(exactWindow);
+  if(abort) { stopAll(ctx,run.id,'Safety limit reached');return {ok:true,abort:true,reason:'Safety limit reached'}; }
   return { ok: true, abort, reason: abort ? run.abort_reason || 'Aborted by user' : undefined };
 }
 
 export function abortCheck(ctx: SchedulerContext, probe: ProbeRow, jobId: string): { abort: boolean; reason?: string } {
   const now = Date.now();
-  ctx.db.prepare("UPDATE probes SET last_seen_at = ?, status = 'active' WHERE id = ?").run(now, probe.id);
+  ctx.db.prepare("UPDATE probes SET last_seen_at = ? WHERE id = ? AND status='active'").run(now, probe.id);
   const row = ctx.db
     .prepare(
-      'SELECT j.abort_requested AS ja, r.abort_requested AS ra, r.abort_reason AS reason FROM jobs j JOIN runs r ON r.id = j.run_id WHERE j.id = ? AND j.probe_id = ?',
+      'SELECT j.abort_requested AS ja, r.abort_requested AS ra, r.abort_reason AS reason FROM jobs j JOIN runs r ON r.id = j.run_id WHERE j.id = ? AND j.probe_id = ? AND j.status = \'running\' AND r.status = \'running\' AND j.lease_expires_at>? AND r.deadline_at>?',
     )
-    .get(jobId, probe.id) as { ja: number; ra: number; reason: string | null } | undefined;
-  if (!row) return { abort: false };
+    .get(jobId, probe.id,now,now) as { ja: number; ra: number; reason: string | null } | undefined;
+  if (!row) return { abort: true, reason:'Missing, retired or expired job' };
   return { abort: !!(row.ja || row.ra), reason: row.reason ?? 'Aborted by user' };
+}
+
+function stopAll(ctx:SchedulerContext,id:string,reason:string) {
+  ctx.db.prepare("UPDATE runs SET abort_requested=1,abort_reason=coalesce(abort_reason,?) WHERE id=? AND status IN ('queued','running')").run(reason,id);
+  ctx.db.prepare("UPDATE jobs SET abort_requested=1,finished_at=?,status='aborted' WHERE run_id=? AND status='queued'").run(Date.now(),id);
+  ctx.db.prepare("UPDATE jobs SET abort_requested=1 WHERE run_id=? AND status='running'").run(id);
 }
 
 export function completeJob(
@@ -1251,16 +1312,27 @@ export function completeJob(
     | JobRow
     | undefined;
   if (!job) throw new SchedulerError('NOT_FOUND', 'Job not found.', 404);
-  const status = body.status === 'aborted' || body.result?.aborted ? 'aborted' : 'completed';
-  if (job.status === 'completed' || job.status === 'aborted') return { ok: true };
-  db.prepare('UPDATE jobs SET status = ?, result_json = ?, finished_at = ?, error = ? WHERE id = ?').run(
-    status,
-    JSON.stringify(body.result),
-    now,
-    status === 'aborted' ? body.result?.abortReason || 'Aborted' : null,
-    jobId,
-  );
-  db.prepare("UPDATE probes SET last_seen_at = ?, status = 'active' WHERE id = ?").run(now, probe.id);
+  const digest=sha256Hex(JSON.stringify(body));
+  if (job.result_hash===digest) return {ok:true};
+  if (job.status!=='running' || (job.lease_expires_at??0)<=now) throw new SchedulerError('STALE_JOB','Attempt closed.',409);
+  const run=getRunById(ctx,job.run_id)!;
+  if (run.status!=='running' || run.deadline_at<=now) {
+    if(job.abort_requested) db.prepare("UPDATE jobs SET status='aborted',finished_at=? WHERE id=? AND status='running'").run(now,jobId);
+    throw new SchedulerError('STALE_JOB','Run closed.',409);
+  }
+  const validated=parseResult(body.result,JSON.parse(job.job_json),probe.id,ctx.config.isProd);
+  if(!validated)
+    throw new SchedulerError('INVALID_RESULT','Result does not match the job contract.',400);
+  const status = body.status==='aborted' || body.result.aborted || run.abort_requested ? 'aborted' : 'completed';
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const changed=db.prepare(`UPDATE jobs SET status=?,result_json=?,result_hash=?,finished_at=?,error=?
+      WHERE id=? AND status='running' AND lease_expires_at>? AND EXISTS (SELECT 1 FROM runs WHERE id=? AND status='running')`)
+      .run(status,JSON.stringify(validated),digest,now,status==='aborted'?'Aborted':null,jobId,now,job.run_id);
+    if(!changed.changes) throw new SchedulerError('STALE_JOB','Attempt closed.',409);
+    if(status==='aborted') stopAll(ctx,job.run_id,'Worker stopped');
+    db.exec('COMMIT');
+  } catch(e){db.exec('ROLLBACK');throw e;}
   finalizeRun(ctx, job.run_id);
   return { ok: true };
 }
@@ -1272,18 +1344,15 @@ export function failJob(ctx: SchedulerContext, probe: ProbeRow, jobId: string, e
     | JobRow
     | undefined;
   if (!job) throw new SchedulerError('NOT_FOUND', 'Job not found.', 404);
-  db.prepare("UPDATE probes SET last_seen_at = ?, status = 'active' WHERE id = ?").run(now, probe.id);
-  db.prepare("UPDATE jobs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?").run(
-    error.slice(0, 2000),
-    now,
-    jobId,
-  );
-  db.prepare("UPDATE runs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?").run(
-    `Probe failed: ${error}`.slice(0, 2000),
-    now,
-    job.run_id,
-  );
-  db.prepare("UPDATE jobs SET abort_requested = 1 WHERE run_id = ? AND status IN ('queued','running')").run(job.run_id);
+  if (job.status==='failed' && job.error==='Worker reported failure') return {ok:true};
+  if (job.status!=='running' || (job.lease_expires_at??0)<=now) throw new SchedulerError('STALE_JOB','Attempt closed.',409);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const update=db.prepare("UPDATE jobs SET status='failed',error='Worker reported failure',finished_at=? WHERE id=? AND status='running'").run(now,jobId);
+    if (!update.changes) throw new SchedulerError('STALE_JOB','Attempt closed.',409);
+    db.prepare("UPDATE runs SET status='failed',error='Worker reported failure',finished_at=? WHERE id=? AND status IN ('queued','running')").run(now,job.run_id);
+    db.exec('COMMIT');
+  } catch(e){db.exec('ROLLBACK');throw e;}
   return { ok: true };
 }
 
@@ -1297,21 +1366,10 @@ export function abortRun(ctx: SchedulerContext, userId: string | null, runId: st
     throw new SchedulerError('FORBIDDEN', 'Sign in with the owner account first.', 403);
   }
   if (!ACTIVE_STATUSES.includes(run.status as RunStatus)) return toRunPublic(run);
-  const now = Date.now();
-  db.prepare(
-    "UPDATE runs SET abort_requested = 1, abort_reason = 'Aborted by user', finished_at = COALESCE(finished_at, ?) WHERE id = ?",
-  ).run(now, runId);
-  db.prepare("UPDATE jobs SET abort_requested = 1 WHERE run_id = ? AND status IN ('queued','running')").run(runId);
-  // If nothing is running, finish immediately.
-  const running = db
-    .prepare("SELECT COUNT(*) AS c FROM jobs WHERE run_id = ? AND status = 'running'")
-    .get(runId) as { c: number };
-  if (running.c === 0) {
-    db.prepare(
-      "UPDATE jobs SET status = 'aborted', finished_at = COALESCE(finished_at, ?), error = 'Aborted before start' WHERE run_id = ? AND status IN ('queued','assigned')",
-    ).run(now, runId);
-    finalizeRun(ctx, runId);
-  }
+  if (!run.user_id && !run.is_demo) throw new SchedulerError('FORBIDDEN','No owner.',403);
+  if (run.is_demo && (!config.privateMode || !userId)) throw new SchedulerError('FORBIDDEN','Public demos are managed by the scheduler.',403);
+  stopAll(ctx,runId,'Aborted by user');
+  finalizeRun(ctx,runId);
   return toRunPublic(db.prepare('SELECT * FROM runs WHERE id = ?').get(runId) as unknown as RunRow);
 }
 
@@ -1337,10 +1395,11 @@ export function finalizeRun(ctx: SchedulerContext, runId: string): RunRow | null
     return db.prepare('SELECT * FROM runs WHERE id = ?').get(runId) as unknown as RunRow;
   }
   if (jobs.some((j) => !['completed', 'aborted'].includes(j.status))) return run;
-  // Claim aggregation.
+  // Recover the lease after a process interruption. Only one writer may publish.
+  const lease=Date.now()+60000;
   const claimed = db
-    .prepare("UPDATE runs SET status = 'aggregating' WHERE id = ? AND status IN ('queued','running')")
-    .run(runId);
+    .prepare("UPDATE runs SET status='aggregating',aggregation_until=? WHERE id=? AND (status IN ('queued','running') OR (status='aggregating' AND coalesce(aggregation_until,0)<=?))")
+    .run(lease,runId,Date.now());
   if (Number(claimed.changes) === 0) return db.prepare('SELECT * FROM runs WHERE id = ?').get(runId) as unknown as RunRow;
   try {
     const results: RawRunData[] = [];
@@ -1349,7 +1408,7 @@ export function finalizeRun(ctx: SchedulerContext, runId: string): RunRow | null
         try {
           results.push(JSON.parse(j.result_json) as RawRunData);
         } catch {
-          /* skip corrupt result */
+          throw new Error('Invalid result JSON');
         }
       }
     }
@@ -1365,13 +1424,13 @@ export function finalizeRun(ctx: SchedulerContext, runId: string): RunRow | null
       throw new Error('No probe results were received.');
     }
     const profile = JSON.parse(run.plan_json) as ReturnType<typeof resolveProfile>['profile'];
-    const aborted = results.some((r) => r.aborted) || !!run.abort_requested;
+    const aborted = jobs.some(j=>j.status==='aborted') || results.some((r) => r.aborted) || !!run.abort_requested;
     const abortReason = results.find((r) => r.aborted)?.abortReason ?? run.abort_reason ?? undefined;
     const startedAt = results.reduce(
       (min, r) => Math.min(min, r.startedAt || run.created_at),
       run.started_at ?? run.created_at,
     );
-    const finishedAt = results.reduce((max, r) => Math.max(max, r.finishedAt || 0), Date.now());
+    const finishedAt = results.reduce((max,r)=>Math.max(max,r.finishedAt),startedAt);
     let regionLabels: string[] = [];
     try {
       regionLabels = JSON.parse(run.regions_json || '[]');
@@ -1414,6 +1473,9 @@ export function finalizeRun(ctx: SchedulerContext, runId: string): RunRow | null
     const compactRaw = results.map(({ screenshots: _shots, ...rest }) => rest);
     db.exec('BEGIN IMMEDIATE');
     try {
+      if (!db.prepare("SELECT id FROM runs WHERE id=? AND status='aggregating' AND aggregation_until=?").get(runId,lease)) {
+        db.exec('ROLLBACK'); return getRunById(ctx,runId)??null;
+      }
       db.prepare(
         'UPDATE runs SET status = ?, verdict = ?, report_json = ?, raw_json = ?, finished_at = ?, started_at = ?, abort_reason = ?, error = NULL WHERE id = ?',
       ).run(
@@ -1433,16 +1495,11 @@ export function finalizeRun(ctx: SchedulerContext, runId: string): RunRow | null
       throw txErr;
     }
   } catch (err) {
-    db.prepare("UPDATE runs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?").run(
-      `Could not build report: ${err instanceof Error ? err.message : String(err)}`.slice(0, 2000),
-      Date.now(),
-      runId,
-    );
+    db.prepare("UPDATE runs SET status='failed',error='Could not build report',finished_at=? WHERE id=? AND status='aggregating' AND aggregation_until=?")
+      .run(Date.now(),runId,lease);
   }
   return db.prepare('SELECT * FROM runs WHERE id = ?').get(runId) as unknown as RunRow;
 }
-
-let lastPruneAt = 0;
 
 export function watchdog(ctx: SchedulerContext): void {
   const { db, config } = ctx;
@@ -1452,8 +1509,8 @@ export function watchdog(ctx: SchedulerContext): void {
 
   // 1) Fail running jobs whose probe lease expired (probe crashed or lost connectivity).
   const expiredJobs = db
-    .prepare("SELECT id, run_id FROM jobs WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?")
-    .all(staleCutoff) as unknown as { id: string; run_id: string }[];
+    .prepare("SELECT id, run_id FROM jobs WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?")
+    .all(now) as unknown as { id: string; run_id: string }[];
   for (const j of expiredJobs) {
     db.prepare("UPDATE jobs SET status = 'failed', error = 'Probe lease expired (probe went offline)', finished_at = ? WHERE id = ?").run(
       now,
@@ -1463,8 +1520,8 @@ export function watchdog(ctx: SchedulerContext): void {
 
   // 2) Fail any run past its hard deadline + grace period (including runs with wedged 'running' jobs).
   const stuck = db
-    .prepare("SELECT * FROM runs WHERE status IN ('queued','running') AND deadline_at < ?")
-    .all(now - config.testDeadlineGraceMs) as unknown as RunRow[];
+    .prepare("SELECT * FROM runs WHERE status IN ('queued','running') AND deadline_at <= ?")
+    .all(now) as unknown as RunRow[];
   for (const run of stuck) {
     db.prepare(
       "UPDATE jobs SET abort_requested = 1, status = 'failed', error = 'Timed out', finished_at = ? WHERE run_id = ? AND status IN ('queued','assigned','running')",
@@ -1474,38 +1531,46 @@ export function watchdog(ctx: SchedulerContext): void {
     ).run(now, run.id);
   }
 
+  db.prepare("UPDATE jobs SET status='failed',error='Queue deadline expired',finished_at=? WHERE status='queued' AND created_at<?").run(now,now-30000);
+  db.prepare("UPDATE jobs SET status='aborted',finished_at=? WHERE status='queued' AND run_id IN (SELECT id FROM runs WHERE abort_requested=1 OR status IN ('aborted','completed','failed'))").run(now);
   // 3) Finalize any runs whose jobs are all done (e.g. after an abort or lease expiry).
   const pending = db
     .prepare("SELECT id FROM runs WHERE status IN ('queued','running','aggregating')")
     .all() as unknown as { id: string }[];
   for (const p of pending) finalizeRun(ctx, p.id);
 
-  // 4) Periodic retention cleanup for ancient demo runs (>14 days beyond latest 500 demo runs) + stale offline probes (>7 days).
-  if (now - lastPruneAt > 10 * 60_000) {
-    lastPruneAt = now;
-    const oldDemoCutoff = now - 14 * 24 * 60 * 60 * 1000;
-    db.prepare(
-      `DELETE FROM runs
-       WHERE is_demo = 1
-         AND status IN ('completed','failed','aborted')
-         AND created_at < ?
-         AND id NOT IN (SELECT id FROM runs WHERE is_demo = 1 ORDER BY created_at DESC LIMIT 500)`,
-    ).run(oldDemoCutoff);
-    const deadProbeCutoff = now - 7 * 24 * 60 * 60 * 1000;
-    db.prepare(
-      `DELETE FROM probes
-       WHERE status = 'stale'
-         AND last_seen_at < ?
-         AND id NOT IN (SELECT DISTINCT probe_id FROM jobs WHERE status IN ('queued','running'))`,
-    ).run(deadProbeCutoff);
-  }
+  db.prepare('DELETE FROM sessions WHERE expires_at<=?').run(now);
+  db.prepare('DELETE FROM intents WHERE created_at<? AND (run_id IS NULL OR run_id NOT IN (SELECT id FROM runs))').run(now-30*86400000);
+  db.prepare("UPDATE runs SET visibility='private',share_until=NULL WHERE share_until<=?").run(now);
+  db.prepare("UPDATE runs SET raw_json=NULL,progress_json=NULL,progress_history_json='[]' WHERE finished_at<? AND status IN ('completed','aborted','failed') AND (raw_json IS NOT NULL OR progress_json IS NOT NULL)").run(now-86400000);
+  db.prepare("UPDATE jobs SET result_json=NULL,progress_json=NULL WHERE finished_at<? AND (result_json IS NOT NULL OR progress_json IS NOT NULL) AND run_id IN (SELECT id FROM runs WHERE status IN ('completed','aborted','failed'))").run(now-86400000);
+  db.prepare(`DELETE FROM runs WHERE status IN ('completed','failed','aborted') AND id NOT IN (SELECT run_id FROM jobs WHERE status='running')
+    AND finished_at <= ? - 86400000 * CASE WHEN is_demo=1 THEN 1 WHEN status='failed' THEN 7 WHEN user_id IN (SELECT id FROM users WHERE plan IN ('pro','agency')) THEN 365 ELSE 30 END`).run(now);
+  db.prepare("DELETE FROM probes WHERE status IN ('offline','stale') AND last_seen_at<? AND id NOT IN (SELECT probe_id FROM jobs)").run(now-7*86400000);
+  db.prepare("DELETE FROM usage_ledger WHERE created_at<? AND run_id NOT IN (SELECT id FROM runs)").run(now-400*86400000);
 }
 
-export function listRuns(ctx: SchedulerContext, userId: string, limit = 50): TestRunPublic[] {
-  const rows = ctx.db
-    .prepare('SELECT * FROM runs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?')
-    .all(userId, Math.max(1, Math.min(100, limit))) as unknown as RunRow[];
-  return rows.map(toRunPublic);
+type RunCursor = {time:number; id:string; newer:boolean};
+export function encodeCursor(row:TestRunPublic,newer=false) {
+  return Buffer.from(JSON.stringify([Date.parse(row.createdAt),row.id,newer])).toString('base64url');
+}
+export function decodeCursor(value:string): RunCursor {
+  try {
+    if (!/^[a-zA-Z0-9_-]{1,256}$/.test(value)) throw Error();
+    const [time,id,newer]=JSON.parse(Buffer.from(value,'base64url').toString('utf8'));
+    if (!Number.isSafeInteger(time)||time<0||typeof id!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(id)||typeof newer!=='boolean') throw Error();
+    return {time,id,newer};
+  } catch {throw new SchedulerError('INVALID_PAGE','Invalid history cursor.',400);}
+}
+export function listRuns(ctx: SchedulerContext, userId:string,limit=50,offset=0,cursor?:RunCursor):TestRunPublic[] {
+  const order=cursor?.newer?'ASC':'DESC';
+  const after=cursor ? ' AND (created_at,id) '+(cursor.newer?'>':'<')+' (?,?)' : '';
+  const params=cursor?[cursor.time,cursor.id]:[];
+  const rows=ctx.db.prepare(`SELECT id,slug,url,host,label,profile,mode,status,verdict,visibility,share_until,is_demo,sandbox,
+    created_at,started_at,finished_at,deadline_at,abort_reason,error,(report_json IS NOT NULL) AS report_json
+    FROM runs WHERE user_id=?${after} ORDER BY created_at ${order},id ${order} LIMIT ? OFFSET ?`)
+    .all(userId,...params,Math.max(1,Math.min(101,limit)),cursor?0:offset) as unknown as RunRow[];
+  return rows.map(row=>ctx.config.privateMode ? {...toRunPublic(row), visibility:'private' as const} : toRunPublic(row));
 }
 
 export function getRunById(ctx: SchedulerContext, runId: string): RunRow | undefined {
@@ -1528,12 +1593,14 @@ export function buildRunDetail(ctx: SchedulerContext, run: RunRow): RunDetailRes
   if (run.report_json) {
     try {
       report = JSON.parse(run.report_json);
+      report.run.visibility=ctx.config.privateMode ? 'private' : toRunPublic(run).visibility;
+      report.run.slug=run.slug;
     } catch {
       report = undefined;
     }
   }
   return {
-    run: toRunPublic(run),
+    run: ctx.config.privateMode ? {...toRunPublic(run), visibility:'private'} : toRunPublic(run),
     report,
     progressHistory: history,
     jobs: jobs.map((j) => {
@@ -1554,8 +1621,13 @@ export function updateRunVisibility(ctx: SchedulerContext, userId: string, runId
   if (!run) throw new SchedulerError('NOT_FOUND', 'Run not found.', 404);
   if (run.user_id !== userId) throw new SchedulerError('FORBIDDEN', 'You do not own this run.', 403);
   if (run.sandbox && visibility === 'public') throw new SchedulerError('SANDBOX_PRIVATE', 'Sandbox runs are always private.');
-  if (run.is_demo) throw new SchedulerError('DEMO_FIXED', 'Demo runs are always public.', 400);
-  ctx.db.prepare('UPDATE runs SET visibility = ? WHERE id = ?').run(visibility, runId);
+  if (run.is_demo) throw new SchedulerError('DEMO_FIXED', 'Demo sharing follows the instance policy.', 400);
+  if (visibility==='public' && (ctx.config.privateMode || !run.report_json || run.status!=='completed'))
+    throw new SchedulerError('PRIVATE_ONLY','Only completed reports on public instances may be shared.',403);
+  const slug=shareSlug();
+  ctx.db.prepare(`UPDATE runs SET visibility=?,slug=?,share_until=?,
+    report_json=CASE WHEN report_json IS NULL THEN NULL ELSE json_set(report_json,'$.run.visibility',?,'$.run.slug',?) END WHERE id=?`)
+    .run(visibility,slug,visibility==='public'?Date.now()+86400000:null,visibility,slug,runId);
   return toRunPublic(ctx.db.prepare('SELECT * FROM runs WHERE id = ?').get(runId) as unknown as RunRow);
 }
 
@@ -1563,66 +1635,17 @@ export function deleteRun(ctx: SchedulerContext, userId: string, runId: string):
   const run = ctx.db.prepare('SELECT * FROM runs WHERE id = ?').get(runId) as unknown as RunRow | undefined;
   if (!run) throw new SchedulerError('NOT_FOUND', 'Run not found.', 404);
   if (run.user_id !== userId) throw new SchedulerError('FORBIDDEN', 'You do not own this run.', 403);
-  ctx.db.prepare('UPDATE jobs SET abort_requested = 1 WHERE run_id = ?').run(runId);
+  if(ACTIVE_STATUSES.includes(run.status as RunStatus) || ctx.db.prepare("SELECT 1 FROM jobs WHERE run_id=? AND status IN ('queued','running')").get(runId))
+    throw new SchedulerError('RUN_ACTIVE','Cancel and wait for every worker to stop before deletion.',409);
   ctx.db.prepare('DELETE FROM runs WHERE id = ?').run(runId);
 }
 
-export function demoRateCheck(ctx: SchedulerContext, ip: string): { allowed: boolean; retryAfterSeconds: number } {
-  const windowMs = ctx.config.demoRateLimitSeconds * 1000;
-  if (windowMs <= 0) return { allowed: true, retryAfterSeconds: 0 };
-  const bucket = demoHits.get(ip);
-  const now = Date.now();
-  const hits = (bucket ?? []).filter((t) => now - t < windowMs);
-  if (hits.length >= 1) {
-    demoHits.set(ip, hits);
-    return { allowed: false, retryAfterSeconds: Math.ceil((windowMs - (now - hits[0]!)) / 1000) };
-  }
-  hits.push(now);
-  demoHits.set(ip, hits);
-  if (demoHits.size > 5000) {
-    for (const [k, v] of demoHits) {
-      if (!v.some((t) => now - t < windowMs)) demoHits.delete(k);
-    }
-  }
-  return { allowed: true, retryAfterSeconds: 0 };
+function checkBudget(ctx:SchedulerContext, key:string, seconds:number) {
+  const result=quota(ctx,key,1,seconds*1000);
+  return {allowed:result.allowed,retryAfterSeconds:result.allowed ? 0 : Math.ceil(result.retryAfterMs/1000)};
 }
-const demoHits = new Map<string, number[]>();
-
-/** Give back the most recent quick-test slot (used when a request only polled a warming fleet). */
-export function refundQuickTestHit(ip: string): void {
-  const hits = quickHits.get(ip);
-  if (hits && hits.length) {
-    hits.pop();
-    if (!hits.length) quickHits.delete(ip);
-  }
-}
-
-export function quickTestRateCheck(ctx: SchedulerContext, ip: string): { allowed: boolean; retryAfterSeconds: number } {
-  const windowMs = ctx.config.quickRateLimitSeconds * 1000;
-  if (windowMs <= 0) return { allowed: true, retryAfterSeconds: 0 };
-  const bucket = quickHits.get(ip);
-  const now = Date.now();
-  const hits = (bucket ?? []).filter((t) => now - t < windowMs);
-  if (hits.length >= 1) {
-    quickHits.set(ip, hits);
-    return { allowed: false, retryAfterSeconds: Math.ceil((windowMs - (now - hits[0]!)) / 1000) };
-  }
-  hits.push(now);
-  quickHits.set(ip, hits);
-  if (quickHits.size > 5000) {
-    for (const [k, v] of quickHits) {
-      if (!v.some((t) => now - t < windowMs)) quickHits.delete(k);
-    }
-  }
-  return { allowed: true, retryAfterSeconds: 0 };
-}
-const quickHits = new Map<string, number[]>();
-
-export function resetQuickTestHits(): void {
-  quickHits.clear();
-}
-
-export function resetDemoHits(): void {
-  demoHits.clear();
-  quickHits.clear();
-}
+export function demoRateCheck(ctx: SchedulerContext, ip: string) { return checkBudget(ctx,'demo:'+ip,ctx.config.demoRateLimitSeconds); }
+export function quickTestRateCheck(ctx: SchedulerContext, ip: string) { return checkBudget(ctx,'quick:'+ip,ctx.config.quickRateLimitSeconds); }
+// Compatibility hooks for tests. Limits now live in each instance's own database.
+export function resetQuickTestHits():void {}
+export function resetDemoHits():void {}

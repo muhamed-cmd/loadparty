@@ -109,7 +109,7 @@ function bindEntries(addresses: string[], role: 'crowd' | 'ipv6', region: string
   });
 }
 
-export async function planEgress(job: JobSpec, target: TargetInfo, env: Env = process.env): Promise<EgressPlan> {
+export async function planEgress(job: JobSpec, target: TargetInfo, env: Env = process.env, signal?: AbortSignal): Promise<EgressPlan> {
   const region = job.region;
   const ipMode: IpMode = job.ipMode;
   // Per-job override keeps demo loopback sources from leaking into real-target runs.
@@ -118,6 +118,7 @@ export async function planEgress(job: JobSpec, target: TargetInfo, env: Env = pr
   const bindable = async (ips: string[]): Promise<string[]> => {
     const out: string[] = [];
     for (const ip of ips) {
+      signal?.throwIfAborted();
       if (await isBindable(ip)) out.push(ip);
     }
     return out;
@@ -183,12 +184,13 @@ export async function planEgress(job: JobSpec, target: TargetInfo, env: Env = pr
 }
 
 /** Start local proxies for bind entries and fill their proxyServer URL. */
-export async function startBindProxies(plan: EgressPlan, allowPrivateTargets = true): Promise<string[]> {
+export async function startBindProxies(plan: EgressPlan, targetUrl: string, allowPrivateTargets = false, signal?: AbortSignal): Promise<string[]> {
   const warnings: string[] = [];
   for (const entry of plan.entries) {
+    signal?.throwIfAborted();
     if (entry.kind !== 'bind' || !entry.localAddress) continue;
     try {
-      const proxy = await createEgressProxy(entry.localAddress, { allowPrivateTargets });
+      const proxy = await createEgressProxy(entry.localAddress, { targetUrl, allowPrivateTargets });
       entry.proxyHandle = proxy;
       entry.proxyServer = proxy.url;
     } catch (err) {
@@ -198,13 +200,6 @@ export async function startBindProxies(plan: EgressPlan, allowPrivateTargets = t
     }
   }
   return warnings;
-}
-
-/** Build the transport options for a request through one egress entry. */
-export function viaFor(entry: EgressEntry): ViaOptions {
-  if (entry.kind === 'bind' && entry.proxyServer) return { proxy: entry.proxyServer };
-  if (entry.kind === 'proxy' && entry.proxyUrl) return { proxy: entry.proxyUrl };
-  return {};
 }
 
 /** Build the transport options for the protocol engine (direct source binding). */
@@ -220,15 +215,15 @@ interface EchoResult {
   error?: string;
 }
 
-async function echoOnce(echoUrl: string, via: ViaOptions): Promise<EchoResult> {
+async function echoOnce(echoUrl: string, via: ViaOptions, signal?: AbortSignal): Promise<EchoResult> {
   try {
     const res = await requestVia(echoUrl, {
-      method: 'GET',
+      method: 'GET', signal,
       headers: { accept: 'application/json,text/plain,*/*', 'accept-encoding': 'identity' },
       via,
       timeoutMs: 10_000,
     });
-    if (res.status >= 400) return { ok: false, error: `echo returned HTTP ${res.status}` };
+    if (res.status !== 200) return { ok: false, error: `echo returned HTTP ${res.status}` };
     const text = res.body.toString('utf8').trim();
     let ip: string | undefined;
     try {
@@ -238,8 +233,8 @@ async function echoOnce(echoUrl: string, via: ViaOptions): Promise<EchoResult> {
       ip = text;
     }
     ip = ip ? ip.replace(/^\[|\]$/g, '').trim() : undefined;
-    if (!ip) return { ok: false, error: `echo response had no IP (${text.slice(0, 80)})` };
-    return { observedIp: ip, ok: true };
+    if (!ip || !net.isIP(ip)) return {ok:false,error:'Malformed IP echo'};
+    return { observedIp: canonicalizeIp(ip), ok: true };
   } catch (err) {
     return { ok: false, error: (err as Error).message };
   }
@@ -249,16 +244,12 @@ async function echoOnce(echoUrl: string, via: ViaOptions): Promise<EchoResult> {
  * Verify every unique egress entry through the echo endpoint and fill the
  * EgressInfo. Returns warnings when verification fails.
  */
-export async function verifyEgress(plan: EgressPlan, echoUrl: string): Promise<string[]> {
+export async function verifyEgress(plan: EgressPlan, echoUrl: string, signal?: AbortSignal): Promise<string[]> {
   const warnings: string[] = [];
   for (const entry of plan.entries) {
-    // For bound entries, bind directly during echo verification if the echo endpoint
-    // is a trusted local/control-plane endpoint and allowPrivateTargets blocked the proxy,
-    // or route via the local egress proxy when reachable.
-    let result = await echoOnce(echoUrl, viaFor(entry));
-    if (!result.ok && entry.kind === 'bind' && entry.localAddress && /403|echo returned HTTP 403/i.test(result.error ?? '')) {
-      result = await echoOnce(echoUrl, { localAddress: entry.localAddress });
-    }
+    signal?.throwIfAborted();
+    // Verify the source separately. The browser proxy must never admit a control origin.
+    const result = await echoOnce(echoUrl, protocolViaFor(entry),signal);
     if (result.ok) {
       const observed = result.observedIp!;
       const canonObserved = canonicalizeIp(observed);

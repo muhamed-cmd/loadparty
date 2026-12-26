@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { MeResponse, UserPublic, UsagePublic } from '@core/types';
+import { useToast } from '../components/Toast';
 import { api } from './api';
 import { useRouter } from './router';
 
@@ -28,6 +29,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const { navigate } = useRouter();
+  const { toast } = useToast();
 
   const refresh = useCallback(async (): Promise<MeResponse | null> => {
     try {
@@ -61,15 +63,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === 'lp.logout') window.location.replace('/');
+    };
+    const recheck = () => { void refresh(); };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('focus', recheck);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('focus', recheck);
+    };
+  }, [refresh]);
+
   const logout = useCallback(async () => {
     try {
-      await api.logout();
+      if (!(await api.logout()).ok) throw new Error('Pending logout');
     } catch {
-      // Even if the logout call fails, clear local state and head home.
+      toast('Sign-out could not be confirmed. Check your connection and retry before leaving this device.', 'error');
+      return;
     }
+    try { localStorage.setItem('lp.logout', String(Date.now())); } catch { /* Revalidate on focus. */ }
     setMe(null);
     navigate('/');
-  }, [navigate]);
+  }, [navigate, toast]);
 
   const value = useMemo<AuthContextValue>(
     () => ({

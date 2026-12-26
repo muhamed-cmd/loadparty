@@ -4,7 +4,7 @@ Thanks for helping make launch-day testing available to everyone. Contributions 
 
 ## Quick start
 
-Requirements: Node 22.5+ (24 recommended), pnpm 11+, Chromium for Playwright.
+Requirements: Node 24.24.0, pnpm 11.9.0, Chromium for Playwright.
 
 ```bash
 git clone https://github.com/muhamed-cmd/loadparty && cd loadparty
@@ -19,7 +19,7 @@ pnpm run build && pnpm start
 Run a local test without an account:
 
 ```bash
-pnpm cli test http://localhost:4310/demo-site/ --visitors 8 --hold 12 --i-own-this-site
+pnpm cli test http://127.0.0.1:4310/demo-site/ --visitors 8 --hold 12 --i-own-this-site
 ```
 
 ## Before opening a PR
