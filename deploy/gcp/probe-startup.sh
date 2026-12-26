@@ -62,8 +62,9 @@ vm.swappiness=10
 fs.file-max=2097152
 net.core.somaxconn=4096
 net.ipv4.ip_local_port_range=10240 65000
+kernel.apparmor_restrict_unprivileged_userns=0
 SYSCTL
-sysctl --system >/dev/null
+sysctl --system >/dev/null || true
 
 # Persistent private worker outbox directory (strictly 0700 and owned by UID 1000 node).
 mkdir -p /var/lib/loadparty-outbox

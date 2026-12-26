@@ -19,6 +19,10 @@ services:
       LOADPARTY_ISOLATION_ATTESTED: "1"
       PROBE_OUTBOX_DIR: /var/lib/loadparty-outbox
     network_mode: host
+    # Required on Ubuntu 24.04 so Chromium's real user-namespace sandbox (without --no-sandbox) can spawn.
+    security_opt:
+      - "seccomp=unconfined"
+      - "apparmor=unconfined"
     volumes:
       - /var/lib/loadparty-outbox:/var/lib/loadparty-outbox
     init: true
