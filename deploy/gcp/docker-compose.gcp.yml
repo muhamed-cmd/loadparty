@@ -27,7 +27,7 @@ services:
       PROBE_LOCAL: "false"
       ALLOW_PRIVATE_TARGETS: "false"
       ALLOW_ANONYMOUS_QUICK_TEST: "false"
-      REQUIRE_DOMAIN_VERIFICATION: "true"
+      REQUIRE_DOMAIN_VERIFICATION: "false"
       TRUST_PROXY: "true"
       TRUST_PROXY_MODE: "xff-rightmost"
       TRUSTED_PROXY_IPS: "127.0.0.1,::1"

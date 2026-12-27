@@ -202,7 +202,7 @@ export function getMeta(ctx: SchedulerContext): MetaResponse {
     quickTest: {
       enabled: (!!region && slots(region) >= ctx.config.quickVisitors) || presetStatus(ctx).ready,
       region, capacity: region ? slots(region) : 0,
-      requireDomainVerification: ctx.config.isProd || ctx.config.requireDomainVerification,
+      requireDomainVerification: ctx.config.requireDomainVerification,
       allowAnonymous: false,
       visitors: ctx.config.quickVisitors,
       holdSeconds: ctx.config.quickHoldSeconds,
@@ -432,7 +432,7 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
     const prior=checkIntent(ctx,user.id,opts.intent,fingerprint);
     if (prior) return prior;
   }
-  if (config.isProd && !demo && !config.requireDomainVerification) throw new SchedulerError('CONFIG','Ownership verification required.',503);
+  if (config.isProd && !config.privateMode && !demo && !config.requireDomainVerification) throw new SchedulerError('CONFIG','Ownership verification required.',503);
   if (!demo && !quota(ctx,'submission:'+user!.id,30,60000).allowed)
     throw new SchedulerError('RATE_LIMITED','Too many requests.',429);
   if (!demo && (input.url.includes('?') || input.url.includes('#') || input.url.length>2048))
@@ -622,13 +622,13 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
   if (!requested.length) throw new SchedulerError('NO_PROBES', 'No probes are online.', 503);
 
   const sandbox = false;
-  if (config.requireDomainVerification || !isLocalFixture(config,target.url)) {
+  if (config.requireDomainVerification) {
     const row = db.prepare('SELECT * FROM domains WHERE user_id=? AND hostname=? AND origin=? AND verified=1')
       .get(user.id,hostname,target.origin) as unknown as DomainRow | undefined;
     if (!row || !(await verifyAndUpdateDomain(ctx,row))?.verified)
       throw new SchedulerError('DOMAIN_UNVERIFIED','Verify this exact origin under Domains before starting a test.',403,{hostname});
-    if (config.isProd) await validateRedirectChain(target.url,{allowPrivateTargets:false,sameSiteHost:hostname});
   }
+  if (config.isProd) await validateRedirectChain(target.url,{allowPrivateTargets:false,sameSiteHost:config.requireDomainVerification ? hostname : undefined});
 
   if (sandbox) {
     // Sandbox always uses one region.

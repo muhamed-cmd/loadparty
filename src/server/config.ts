@@ -248,7 +248,7 @@ export function validatePrivateConfig(c: Config): void {
   }
   if (c.isProd) {
     const url = new URL(c.publicUrl);
-    if (!c.requireDomainVerification || c.allowPrivateTargets || c.probeLocal || (c.devAuth && !c.privateMode))
+    if ((!c.requireDomainVerification && !c.privateMode) || c.allowPrivateTargets || c.probeLocal || (c.devAuth && !c.privateMode))
       throw new Error('Production requires verified public targets, isolated probes and no public developer login.');
     if (url.protocol !== 'https:' || c.publicUrl !== url.origin) throw new Error('Set PUBLIC_URL to the HTTPS origin.');
     if (!c.github.enabled && !c.devAuth) throw new Error('Configure authentication before starting production.');

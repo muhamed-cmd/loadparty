@@ -9,8 +9,8 @@ export function cleanTarget(raw: string): URL {
   return new URL(normalizeUrl(raw));
 }
 
-export function needsVerification(target: URL, meta: MetaResponse) {
-  return meta.quickTest?.requireDomainVerification !== false || !['127.0.0.1','[::1]','localhost'].includes(target.hostname);
+export function needsVerification(_target: URL, meta: MetaResponse) {
+  return meta.quickTest?.requireDomainVerification !== false;
 }
 
 export function reviewTarget(raw: string, mode: Mode, meta: MetaResponse, plan: PlanLimits, domains: DomainPublic[]) {
