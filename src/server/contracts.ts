@@ -44,7 +44,7 @@ const key=z.string().max(2048).refine(k=>!['__proto__','constructor','prototype'
 const counters=z.record(key,count);
 const endpoints=z.record(key,z.object({requests:count,failed:count,statuses:counters}).refine(e=>e.failed<=e.requests));
 const errors=z.array(z.object({kind:z.enum(['http','js','network','timeout','console']),status:count.nullish(),
-  url:text.optional(),message:text.optional(),atMs:measure.optional(),endpoint:text.optional(),active:count.optional()})).max(5000);
+  url:text.optional(),message:text.optional(),atMs:count.optional(),endpoint:text.optional(),active:count.optional()})).max(5000);
 const session=z.object({
   id:identifier,visitorIndex:count,sessionIndex:count,device:z.enum(['mobile','desktop']),cohort:z.enum(['cold','warm']),region,
   startedAt:count,startedSecond:measure,durationMs:measure,ok:z.boolean(),status:count.nullable(),attempts:count.optional(),
@@ -74,21 +74,25 @@ const resultSchema=z.object({
 });
 export function parseResult(raw:RawRunData, job:JobSpec, probeId:string, production:boolean) {
   const valid=resultSchema.safeParse(raw);
-  if (!valid.success || (production && raw.schemaVersion!==2)) return false;
+  if (!valid.success) {
+    console.warn('[contracts] resultSchema failed:', JSON.stringify(valid.error.issues.slice(0, 3)));
+    return false;
+  }
+  if (production && raw.schemaVersion!==2) { console.warn('[contracts] bad schemaVersion'); return false; }
   const r=valid.data;
-  if (r.browserVisitorsAssigned!==undefined && r.browserVisitorsAssigned!==job.visitors) return false;
-  if (r.synced && (!job.startAt || Math.abs(job.startAt-r.startedAt)>250)) return false;
-  if(production && (r.finishedAt>Date.now()+5000 || r.startedAt<job.deadlineAt-7200000 || r.finishedAt>job.deadlineAt+10000)) return false;
+  if (r.browserVisitorsAssigned!==undefined && r.browserVisitorsAssigned!==job.visitors) { console.warn('[contracts] browserVisitorsAssigned mismatch'); return false; }
+  if (r.synced && (!job.startAt || Math.abs(job.startAt-r.startedAt)>250)) { console.warn('[contracts] synced startAt mismatch'); return false; }
+  if(production && (r.finishedAt>Date.now()+5000 || r.startedAt<job.deadlineAt-7200000 || r.finishedAt>job.deadlineAt+10000)) { console.warn('[contracts] timestamp bounds failed', { finishedAt: r.finishedAt, now: Date.now(), startedAt: r.startedAt, deadlineAt: job.deadlineAt }); return false; }
   if(r.protocol?.htmlHistogram && (Object.keys(r.protocol.htmlHistogram).length>3000 ||
-    Object.values(r.protocol.htmlHistogram).reduce((a,b)=>a+b,0)>r.protocol.requests)) return false;
+    Object.values(r.protocol.htmlHistogram).reduce((a,b)=>a+b,0)>r.protocol.requests)) { console.warn('[contracts] histogram failed'); return false; }
   if (r.jobId!==job.jobId || r.region!==job.region || r.probeId!==probeId || r.startedAt>r.finishedAt ||
       r.target.url!==job.targetUrl || r.target.host!==new URL(job.targetUrl).hostname ||
       r.visitorsAssigned!==job.visitors+job.protocolVisitors || r.protocolVisitorsAssigned!==job.protocolVisitors ||
       !!r.protocol && (!job.protocolVisitors || r.protocol.failed>r.protocol.requests) ||
-      r.ipModeRequested!==job.ipMode) return false;
+      r.ipModeRequested!==job.ipMode) { console.warn('[contracts] metadata mismatch'); return false; }
   const ids=new Set<string>();
   for (const s of r.browserSessions) {
-    if (ids.has(s.id) || s.region!==r.region || s.visitorIndex<job.visitorStart || s.visitorIndex>=job.visitorStart+job.visitors) return false;
+    if (ids.has(s.id) || s.region!==r.region || s.visitorIndex<job.visitorStart || s.visitorIndex>=job.visitorStart+job.visitors) { console.warn('[contracts] session identity mismatch'); return false; }
     ids.add(s.id);
   }
   // The parsed copy drops all unrecognised worker fields before storage.

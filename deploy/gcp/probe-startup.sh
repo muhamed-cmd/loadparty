@@ -68,6 +68,7 @@ sysctl --system >/dev/null || true
 
 # Persistent private worker outbox directory (strictly 0700 and owned by UID 1000 node).
 mkdir -p /var/lib/loadparty-outbox
+find /var/lib/loadparty-outbox -maxdepth 1 -name '*.pending' -mmin +5 -delete 2>/dev/null || true
 chown 1000:1000 /var/lib/loadparty-outbox
 chmod 700 /var/lib/loadparty-outbox
 
