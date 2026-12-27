@@ -1123,7 +1123,7 @@ export function claimJob(ctx: SchedulerContext, probe: ProbeRow): { job: JobSpec
     finalizeRun(ctx, run.id);
     return { job: null };
   }
-  if (now-run.created_at>30000 || (config.isProd && !run.is_demo && !db.prepare(
+  if (now-run.created_at>30000 || (config.isProd && config.requireDomainVerification && !run.is_demo && !db.prepare(
       'SELECT 1 FROM domains WHERE user_id=? AND origin=? AND verified=1 AND last_checked_at>=?'
     ).get(run.user_id,new URL(run.url).origin,now-60000))) {
     db.prepare("UPDATE jobs SET status='failed',finished_at=?,error='Queue or ownership expired' WHERE id=? AND status='queued'").run(now,row.id);
