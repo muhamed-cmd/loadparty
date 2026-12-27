@@ -435,8 +435,8 @@ export async function createRun(opts: CreateRunOptions): Promise<CreateRunResult
   if (config.isProd && !config.privateMode && !demo && !config.requireDomainVerification) throw new SchedulerError('CONFIG','Ownership verification required.',503);
   if (!demo && !quota(ctx,'submission:'+user!.id,30,60000).allowed)
     throw new SchedulerError('RATE_LIMITED','Too many requests.',429);
-  if (!demo && (input.url.includes('?') || input.url.includes('#') || input.url.length>2048))
-    throw new SchedulerError('PRIVATE_URL','Remove query parameters and fragments before running a test.');
+  if (!demo && input.url.length>2048)
+    throw new SchedulerError('PRIVATE_URL','URL exceeds the 2048-character limit.');
   if (!demo && input.visibility==='public') throw new SchedulerError('PRIVATE_FIRST','Publish a summary after reviewing the private report.');
   const probes = activeProbes(ctx);
   if (!probes.length && !preset) {

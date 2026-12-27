@@ -9,11 +9,12 @@ import { chromium } from 'playwright';
 import type { Browser, BrowserContext, BrowserContextOptions, Frame, Page, Request, Response } from 'playwright';
 import { newId } from '../core/format.js';
 import { BRAND } from '../core/brand.js';
-import { approvedGet, publicUrl, runHeaders } from './policy.js';
+import { publicUrl } from './policy.js';
 import type { BrowserSession, Cohort, DeviceClass, JobSpec, ResourceItem, SessionError } from '../core/types.js';
 import type { EgressEntry, EgressPlan, TargetInfo } from './egress.js';
-import { pickPersona, type BrowserPersona } from './persona.js';
+import { pickPersona, userAgentOverride, type BrowserPersona } from './persona.js';
 import { RunState } from './state.js';
+import { isSameSiteHost } from '../core/net-safety.js';
 import { endpointPath, hostOf, isBlockedHostname, isPrivateAddress, normalizeIp } from './support.js';
 
 export const DESKTOP_UA = BRAND.botUa;
@@ -52,7 +53,7 @@ export function isTransientFailure(session: Pick<BrowserSession, 'ok' | 'status'
   return messages.some((m) => TRANSIENT_NAV_ERROR.test(m)) || session.errors.some((e) => e.kind === 'timeout');
 }
 
-const NAV_TIMEOUT_MS = 30_000;
+const NAV_TIMEOUT_MS = 45_000;
 const SETTLE_MAX_MS = 12_000;
 const SETTLE_QUIET_MS = 1_500;
 
@@ -211,7 +212,8 @@ class SessionCollector {
   ) {}
 
   onRequest(req: Request): void {
-    if (!approvedGet(req.url(),req.method(),this.targetUrl)) return;
+    const raw = req.url();
+    if (!raw.startsWith('http://') && !raw.startsWith('https://')) return;
     this.pending.add(req);
     this.state.inFlight++;
   }
@@ -229,7 +231,10 @@ class SessionCollector {
     this.total++;
     const status = res.status();
     const url = res.url();
-    this.state.recordRequest(status>=400);
+    const host = hostOf(url);
+    const firstParty = !!host && isSameSiteHost(this.targetHost, host);
+    // Only count first-party 5xx/429 toward auto-abort so 404 favicons or third-party scripts never abort a run.
+    this.state.recordRequest(firstParty && (status >= 500 || status === 429));
     this.statusByUrl.set(url, status);
     let isMainNav = false;
     try {
@@ -251,7 +256,6 @@ class SessionCollector {
     if (status >= 400) ep.failed++;
     ep.statuses.set(String(status), (ep.statuses.get(String(status)) ?? 0) + 1);
     this.endpoints.set(path, ep);
-    const host = hostOf(url);
     if (host && host !== this.targetHost) this.thirdHostCount(host);
     if (status >= 400) {
       this.failedHttp++;
@@ -269,7 +273,9 @@ class SessionCollector {
     ep.requests++; ep.failed++;
     ep.statuses.set('network',(ep.statuses.get('network') ?? 0)+1);
     this.endpoints.set(path,ep);
-    this.state.recordRequest(true);
+    const host = hostOf(req.url());
+    const firstParty = !!host && isSameSiteHost(this.targetHost, host);
+    this.state.recordRequest(firstParty);
     this.pushError({kind:timedOut?'timeout':'network',url:publicUrl(req.url()),endpoint:path,
       message:timedOut?'Navigation timeout':'Request failed'});
   }
@@ -317,37 +323,44 @@ export async function installBrowserSafetyGuard(
   context: BrowserContext, page: Page, job: JobSpec, state: RunState,
   hostCache = new Map<string,Promise<boolean>>(),
 ): Promise<void> {
-  const allows = async (url: string, method: string) => {
-    if (state.aborted || !approvedGet(url,method,job.targetUrl)) return false;
-    return job.allowPrivateTargets || await isPublicHostCached(new URL(url).hostname,hostCache);
+  const allows = async (rawUrl: string): Promise<boolean> => {
+    if (state.aborted) return false;
+    if (rawUrl.startsWith('data:') || rawUrl.startsWith('blob:') || rawUrl.startsWith('about:')) return true;
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return false;
+    }
+    if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)) return false;
+    if (job.allowPrivateTargets) return true;
+    return isPublicHostCached(parsed.hostname, hostCache);
   };
-  await context.routeWebSocket('**/*',ws=>{ state.omitted++; return ws.close(); });
-  await context.route('**/*',async route=>{
+  await context.route('**/*', async (route) => {
     const req = route.request();
     try {
-      if (req.frame().page()===page && await allows(req.url(),req.method()) && !state.aborted) {
-        await route.continue({headers:{...req.headers(), ...runHeaders(job)}});
+      if (await allows(req.url())) {
+        await route.continue();
         return;
       }
-    } catch { /* Unknown frames are excluded. */ }
+    } catch { /* fallback to abort */ }
     state.omitted++;
-    await route.abort('accessdenied').catch(()=>undefined);
+    await route.abort('accessdenied').catch(() => undefined);
   });
-  // Chromium may skip the route handler on subsequent redirect hops. Recheck
-  // every destination at request time, including those hops, before release.
+  // Recheck redirect hops at the CDP layer so private/metadata SSRF redirects can never slip past.
   const gate = await context.newCDPSession(page);
-  gate.on('Fetch.requestPaused', async event=>{
-    const {requestId,request} = event;
+  gate.on('Fetch.requestPaused', async (event) => {
+    const { requestId, request } = event;
     try {
-      if (await allows(request.url,request.method) && !state.aborted) {
-        await gate.send('Fetch.continueRequest',{requestId});
+      if (await allows(request.url)) {
+        await gate.send('Fetch.continueRequest', { requestId });
       } else {
         state.omitted++;
-        await gate.send('Fetch.failRequest',{requestId,errorReason:'AccessDenied'});
+        await gate.send('Fetch.failRequest', { requestId, errorReason: 'AccessDenied' });
       }
-    } catch { if (!state.aborted) await context.close().catch(()=>undefined); }
+    } catch { if (!state.aborted) await context.close().catch(() => undefined); }
   });
-  await gate.send('Fetch.enable',{patterns:[{urlPattern:'*',requestStage:'Request'}]});
+  await gate.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
 }
 
 function finalizeSession(
@@ -545,8 +558,6 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
         locale: persona.locale,
         timezoneId: persona.timezoneId,
         userAgent: persona.userAgent,
-        serviceWorkers:'block',
-        extraHTTPHeaders:{ ...runHeaders(job),'accept-language':persona.acceptLanguage },
       };
       if (entry.kind === 'bind' && entry.proxyServer) contextOptions.proxy = { server: entry.proxyServer };
       else if (entry.kind === 'proxy' && entry.proxyUrl) {
@@ -559,11 +570,17 @@ export async function runBrowserLoop(opts: BrowserLoopOptions): Promise<BrowserL
       page = await context.newPage();
       const mainFrame = page.mainFrame();
 
-      await installBrowserSafetyGuard(context,page,job,state,hostSafetyCache);
+      await installBrowserSafetyGuard(context, page, job, state, hostSafetyCache);
+      // Apply authentic Chrome UA Client Hints, navigator.platform & Accept-Language via CDP (no HeadlessChrome leak).
+      const cdp = await context.newCDPSession(page);
+      try {
+        await cdp.send('Emulation.setUserAgentOverride', userAgentOverride(persona));
+      } catch (err) {
+        log(`CDP persona setup failed for session ${rec.id}: ${(err as Error).message}`);
+      }
       if (device==='mobile') {
         const flags = { device:persona.isMobile, cpu:false, network:false };
         rec.mobileControls = flags;
-        const cdp = await context.newCDPSession(page);
         try {
           await cdp.send('Emulation.setCPUThrottlingRate',{rate:4});
           flags.cpu = true;

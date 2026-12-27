@@ -166,8 +166,9 @@ describe('probe engine', () => {
     const docs = fx().seen.slice(before).filter(r=>r.path==='/' && r.headers['sec-fetch-dest']==='document');
     expect(docs).toHaveLength(6);
     for (const d of docs) {
-      expect(d.headers['user-agent']).toMatch(/LoadPartyBot/);
-      expect(d.headers['x-loadparty-run']).toBe(job.runId);
+      expect(d.headers['user-agent']).toMatch(/Chrome\//);
+      expect(d.headers['user-agent']).not.toMatch(/HeadlessChrome|LoadPartyBot/);
+      expect(d.headers['x-loadparty-run']).toBeUndefined();
     }
   }, 120_000);
 });

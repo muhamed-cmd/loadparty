@@ -36,12 +36,13 @@ describe('browser personas', () => {
     expect(regionPool('apac')[0]!.timezoneId).toMatch(/^(Asia|Australia)\//);
   });
 
-  it('retains explicit identification on every viewport', () => {
+  it('presents authentic Chrome user-agent and Client Hints on every viewport', () => {
     for (const device of ['desktop','mobile'] as const) {
       const p=pickPersona({region:'eu',device,seed:'fixture'});
-      expect(p.userAgent).toMatch(/^LoadPartyBot/);
+      expect(p.userAgent).toMatch(/Chrome\//);
+      expect(p.userAgent).not.toMatch(/HeadlessChrome|LoadPartyBot/);
       expect(p.isMobile).toBe(device==='mobile');
-      expect(p).not.toHaveProperty('userAgentMetadata');
+      expect(p.userAgentMetadata.brands.some((b) => b.brand === 'Google Chrome')).toBe(true);
     }
   });
 });

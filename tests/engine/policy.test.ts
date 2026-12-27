@@ -50,7 +50,8 @@ describe('Offline engine controls',()=>{
     const {job}=fixture();
     expect(()=>requireIsolation({...job,targetUrl:'https://fixture.test/',allowPrivateTargets:false})).toThrow(/isolated/);
     expect(()=>requireIsolation({...job,targetUrl:'http://192.168.1.1/'})).toThrow(/isolated/);
-    expect(()=>requireIsolation({...job,targetUrl:url+'?key=x'})).toThrow(/queries/);
+    expect(()=>requireIsolation({...job,targetUrl:'https://user:pass@fixture.test/'})).toThrow(/credentials/);
+    expect(()=>requireIsolation({...job,targetUrl:'file:///etc/passwd'})).toThrow(/HTTP/);
     expect(publicUrl('https://user:pass@fixture.test/path?q=sensitive#fragment')).toBe('https://fixture.test/path');
     expect(support.endpointPath('https://app.test/a?token=x')).toBe('GET https://app.test/a');
     expect(support.endpointPath('https://a.test/p')).not.toBe(support.endpointPath('https://b.test/p'));

@@ -27,7 +27,7 @@ export function isLoopbackHost(host: string): boolean {
 
 export function requireIsolation(job: JobSpec): void {
   const u = new URL(job.targetUrl);
-  if (!approvedGet(job.targetUrl, 'GET', job.targetUrl) || u.search || u.hash) throw new Error('Use an HTTP(S) URL without queries, fragments or credentials.');
+  if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) throw new Error('Use an HTTP(S) URL without embedded credentials.');
   if (isLoopbackHost(u.hostname) && job.allowPrivateTargets) return;
   if (job.allowPrivateTargets || process.env.LOADPARTY_ISOLATION_ATTESTED !== '1') {
     throw new Error('External work requires a separately isolated, attested worker and public target checks.');

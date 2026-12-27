@@ -24,8 +24,10 @@ describe('reviewing an authorised test', () => {
     expect(() => reviewTarget(origin, 'eu50', settings(60), PLANS[0]!, [domain])).toThrow();
     expect(reviewTarget(origin, 'eu50', settings(60), PLANS[1]!, [domain])).toMatchObject({visitors:50,seconds:15});
   });
-  it('refuses private query links and strips unapproved sign-in destinations', () => {
-    for(const input of [origin+'?s=private', origin+'#private', 'https://a:b@example.test/']) expect(() => cleanTarget(input)).toThrow();
+  it('allows query/fragment targets, refuses credentials, and strips unapproved sign-in destinations', () => {
+    expect(cleanTarget(origin+'?s=1').href).toBe(origin+'/?s=1');
+    expect(cleanTarget(origin+'#section').href).toBe(origin+'/');
+    for(const input of ['https://a:b@example.test/', 'ftp://example.test/']) expect(() => cleanTarget(input)).toThrow();
     expect(safeDestination('/app?tab=runs&offset=50')).toBe('/app?tab=runs&offset=50');
     expect(safeDestination('/app?url=private&preset=eu50')).toBe('/app');
     expect(safeDestination('/api/auth/github')).toBe('/app');

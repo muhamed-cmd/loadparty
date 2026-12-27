@@ -81,7 +81,7 @@ export const TEST_DEFAULTS = {
   dwellSeconds: 8,
   thinkMinSeconds: 3,
   thinkMaxSeconds: 8,
-  sessionTimeoutMs: 35_000,
+  sessionTimeoutMs: 50_000,
 };
 
 export interface ResolveProfileOptions {

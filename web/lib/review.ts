@@ -5,7 +5,6 @@ import { normalizeUrl } from './format';
 export type Mode = 'quick' | 'eu50';
 
 export function cleanTarget(raw: string): URL {
-  if (/[?#]/.test(raw)) throw new Error('Use a public page address without a query string or fragment. Never submit a link containing a secret.');
   return new URL(normalizeUrl(raw));
 }
 

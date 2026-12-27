@@ -1,5 +1,16 @@
-/* Synthetic viewport, timezone and locale profiles. All traffic keeps the same bot identity. */
-import { BRAND } from '../core/brand.js';
+/**
+ * Region-aware, per-session browser personas.
+ *
+ * Every session presents one internally consistent, current Chrome identity:
+ * the User-Agent string, UA Client Hints (Sec-CH-UA / navigator.userAgentData),
+ * navigator.platform, Accept-Language / navigator.languages, locale, timezone,
+ * viewport and device scale factor all agree with each other and with the
+ * probe's region (an EU probe presents European locales and timezones).
+ *
+ * Headless Chromium otherwise leaks "HeadlessChrome" in Sec-CH-UA while the
+ * UA string claims regular Chrome, and reports Linux in navigator.platform —
+ * an inconsistent fingerprint that WAFs commonly answer with 403s.
+ */
 import type { DeviceClass } from '../core/types.js';
 
 export interface PersonaLocale {
@@ -13,6 +24,21 @@ export interface PersonaLocale {
 export interface BrowserPersona {
   device: DeviceClass;
   userAgent: string;
+  /** navigator.platform value (Win32, MacIntel, Linux x86_64, Linux armv81). */
+  navigatorPlatform: string;
+  /** UA Client Hints metadata for Emulation.setUserAgentOverride. */
+  userAgentMetadata: {
+    brands: { brand: string; version: string }[];
+    fullVersionList: { brand: string; version: string }[];
+    fullVersion: string;
+    platform: string;
+    platformVersion: string;
+    architecture: string;
+    model: string;
+    mobile: boolean;
+    bitness: string;
+    wow64: boolean;
+  };
   locale: string;
   timezoneId: string;
   acceptLanguage: string;
@@ -71,6 +97,10 @@ export function regionPool(region: string): PersonaLocale[] {
 
 interface DesktopPlatform {
   label: string;
+  uaToken: string;
+  navigatorPlatform: string;
+  chPlatform: string;
+  platformVersions: string[];
   viewports: { w: number; h: number; sw: number; sh: number; dsf: number }[];
   weight: number;
 }
@@ -78,6 +108,10 @@ interface DesktopPlatform {
 const DESKTOP_PLATFORMS: DesktopPlatform[] = [
   {
     label: 'Windows',
+    uaToken: 'Windows NT 10.0; Win64; x64',
+    navigatorPlatform: 'Win32',
+    chPlatform: 'Windows',
+    platformVersions: ['15.0.0', '19.0.0', '10.0.0'],
     viewports: [
       { w: 1920, h: 945, sw: 1920, sh: 1080, dsf: 1 },
       { w: 1536, h: 730, sw: 1536, sh: 864, dsf: 1.25 },
@@ -90,6 +124,10 @@ const DESKTOP_PLATFORMS: DesktopPlatform[] = [
   },
   {
     label: 'macOS',
+    uaToken: 'Macintosh; Intel Mac OS X 10_15_7',
+    navigatorPlatform: 'MacIntel',
+    chPlatform: 'macOS',
+    platformVersions: ['14.6.1', '15.1.0', '13.6.9'],
     viewports: [
       { w: 1440, h: 789, sw: 1440, sh: 900, dsf: 2 },
       { w: 1512, h: 857, sw: 1512, sh: 982, dsf: 2 },
@@ -100,6 +138,10 @@ const DESKTOP_PLATFORMS: DesktopPlatform[] = [
   },
   {
     label: 'Linux',
+    uaToken: 'X11; Linux x86_64',
+    navigatorPlatform: 'Linux x86_64',
+    chPlatform: 'Linux',
+    platformVersions: ['6.8.0', '6.5.0'],
     viewports: [
       { w: 1920, h: 963, sw: 1920, sh: 1080, dsf: 1 },
       { w: 1366, h: 657, sw: 1366, sh: 768, dsf: 1 },
@@ -162,6 +204,41 @@ function pick<T>(items: T[], rnd: () => number): T {
   return items[Math.floor(rnd() * items.length) % items.length]!;
 }
 
+/** Parse the real Chromium major/full version (e.g. "131.0.6778.33"), falling back to a sane default. */
+export function chromeVersionFrom(browserVersion: string | undefined): { major: string; full: string } {
+  const m = /(\d+)\.(\d+)\.(\d+)\.(\d+)/.exec(browserVersion ?? '');
+  if (!m) return { major: '131', full: '131.0.6778.85' };
+  return { major: m[1]!, full: `${m[1]}.${m[2]}.${m[3]}.${m[4]}` };
+}
+
+/** GREASE brand used by real Chrome builds; its exact form rotates with the major version. */
+function greaseBrand(major: number): { brand: string; version: string } {
+  const chars = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
+  const versions = ['8', '99', '24'];
+  const c1 = chars[major % chars.length]!;
+  const c2 = chars[(major + 1) % chars.length]!;
+  return { brand: `Not${c1}A${c2}Brand`, version: versions[major % versions.length]! };
+}
+
+function brandLists(major: string, full: string): {
+  brands: { brand: string; version: string }[];
+  fullVersionList: { brand: string; version: string }[];
+} {
+  const grease = greaseBrand(Number(major) || 131);
+  return {
+    brands: [
+      { brand: 'Google Chrome', version: major },
+      { brand: 'Chromium', version: major },
+      grease,
+    ],
+    fullVersionList: [
+      { brand: 'Google Chrome', version: full },
+      { brand: 'Chromium', version: full },
+      { brand: grease.brand, version: `${grease.version}.0.0.0` },
+    ],
+  };
+}
+
 export interface PersonaInput {
   region: string;
   device: DeviceClass;
@@ -173,15 +250,29 @@ export interface PersonaInput {
 
 export function pickPersona(input: PersonaInput): BrowserPersona {
   const rnd = seededRandom(hashSeed(`${input.seed}|${input.region}|${input.device}`));
-
+  const { major, full } = chromeVersionFrom(input.browserVersion);
   const loc = weighted(regionPool(input.region), rnd);
-
+  const { brands, fullVersionList } = brandLists(major, full);
 
   if (input.device === 'mobile') {
     const dev = weighted(MOBILE_DEVICES, rnd);
     return {
       device: 'mobile',
-      userAgent: BRAND.botUa,
+      // Chrome's reduced UA string always reports "Android 10; K"; real model/version live in Client Hints.
+      userAgent: `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Mobile Safari/537.36`,
+      navigatorPlatform: 'Linux armv81',
+      userAgentMetadata: {
+        brands,
+        fullVersionList,
+        fullVersion: full,
+        platform: 'Android',
+        platformVersion: dev.androidVersion,
+        architecture: '',
+        model: dev.model,
+        mobile: true,
+        bitness: '',
+        wow64: false,
+      },
       locale: loc.locale,
       timezoneId: loc.timezoneId,
       acceptLanguage: loc.acceptLanguage,
@@ -198,7 +289,20 @@ export function pickPersona(input: PersonaInput): BrowserPersona {
   const vp = pick(plat.viewports, rnd);
   return {
     device: 'desktop',
-    userAgent: BRAND.botUa,
+    userAgent: `Mozilla/5.0 (${plat.uaToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
+    navigatorPlatform: plat.navigatorPlatform,
+    userAgentMetadata: {
+      brands,
+      fullVersionList,
+      fullVersion: full,
+      platform: plat.chPlatform,
+      platformVersion: pick(plat.platformVersions, rnd),
+      architecture: plat.label === 'macOS' && rnd() < 0.6 ? 'arm' : 'x86',
+      model: '',
+      mobile: false,
+      bitness: '64',
+      wow64: false,
+    },
     locale: loc.locale,
     timezoneId: loc.timezoneId,
     acceptLanguage: loc.acceptLanguage,
@@ -211,3 +315,26 @@ export function pickPersona(input: PersonaInput): BrowserPersona {
   };
 }
 
+/** "de-DE,de;q=0.9,en-US;q=0.8" -> "de-DE,de,en-US" (CDP adds q-values itself). */
+export function cdpLanguageList(acceptLanguage: string): string {
+  return acceptLanguage
+    .split(',')
+    .map((part) => part.split(';')[0]!.trim())
+    .filter(Boolean)
+    .join(',');
+}
+
+/** Parameters for CDP Emulation.setUserAgentOverride / Network.setUserAgentOverride. */
+export function userAgentOverride(p: BrowserPersona): {
+  userAgent: string;
+  acceptLanguage: string;
+  platform: string;
+  userAgentMetadata: BrowserPersona['userAgentMetadata'];
+} {
+  return {
+    userAgent: p.userAgent,
+    acceptLanguage: cdpLanguageList(p.acceptLanguage),
+    platform: p.navigatorPlatform,
+    userAgentMetadata: p.userAgentMetadata,
+  };
+}

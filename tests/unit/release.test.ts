@@ -155,7 +155,7 @@ describe('G08 privacy',()=>{
  it('A05 A07 A13 B14 supports expiring summary-only sharing and permanent revocation without quota rollback',async()=>{
   const {add,ctx,create,db,request,login,user}=setup();const p=add();
   const c=await login(),other=await login('other@example.test');
-  expect((await request('/api/tests','POST',{url:'http://127.0.0.1/?secret=CANARY'},c)).status).toBe(400);
+  expect((await request('/api/tests','POST',{url:'http://user:pass@127.0.0.1/'},c)).status).toBe(400);
   const {run}=await create();const j=claimJob(ctx,p).job!;
   completeJob(ctx,p,j.jobId,{result:result(j,p)});
   expect((await request('/api/runs/'+run.id,'GET',undefined,other)).status).toBe(404);
@@ -207,6 +207,7 @@ describe('cross-component acceptance',()=>{
    expect((await request('/api/runs/'+run.id+'/abort','POST',{},other)).status).toBe(403);
    expect((await request('/api/runs/'+run.id,'DELETE',undefined,other)).status).toBe(403);
    config.isProd=true;
+   config.requireDomainVerification=true;
    db.prepare('UPDATE probes SET attested=1,canary_at=?').run(Date.now());
    expect(claimJob(ctx,p).job).toBeNull();
    expect(getRunById(ctx,run.id)?.status).toBe('failed');
